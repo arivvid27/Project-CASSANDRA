@@ -218,3 +218,23 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# ==============================================================================
+# PROJECT CASSANDRA: CUSTOM AI INFRASTRUCTURE & SAFETY GUARDS
+# ==============================================================================
+
+# Local AI/NLP Model Weights Caches
+.laya_cache/
+.cache/huggingface/
+.cache/torch/
+models/
+
+# Testing Swarm Logs & Live Honeypots
+live_swarm_stream.log
+*.log
+
+# Forensic Vault (Contains un-redacted worker agent environment dumps)
+quarantine_vault/
+forensics/
+forensics_case_PID_*/
