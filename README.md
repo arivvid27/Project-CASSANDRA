@@ -1,7 +1,7 @@
 # Project CASSANDRA
 
-[![License: BSL 1.1](https://shields.io)](LICENSE.md)
-[![Status: Commercial Proprietary](https://shields.io)](LICENSE.md)
+[![License: BSL 1.1](https://shields.io)](LICENSE)
+[![Status: Commercial Proprietary](https://shields.io)](LICENSE)
 [![Platform: Linux / WSL2](https://shields.io)](#)
 
 An embedded, non-verbal threat-hunting and forensic containment agent engineered to monitor, evaluate, and freeze rogue agentic workflows at machine speed. 
