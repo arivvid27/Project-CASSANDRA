@@ -10,6 +10,10 @@ Each incident gets ``<vault>/<incident_id>/`` containing:
                                    the previous incident's manifest digest (a hash chain)
 * ``MANIFEST.sig``                - HMAC-SHA256 of the manifest, only when a vault key is set
 
+In an encrypted vault (see ``core.vault_crypto``) the first four become ``<name>.enc``, the
+workspace becomes one ``workspace.tar.enc`` stream, and ``KEY.enc`` holds the wrapped data
+key. No plaintext evidence is ever written to disk, not even while staging.
+
 Incidents are assembled in a hidden temp directory and renamed into place, so a crash
 never leaves a half-written incident that looks sealed. Files end up mode 0400.
 """
@@ -18,15 +22,19 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
 import shutil
 import stat
+import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
+
+from .vault_crypto import KEY_FILE, IncidentSealer
 
 log = logging.getLogger("cassandra")
 
@@ -140,14 +148,21 @@ class QuarantineVault:
         root: Path,
         key: bytes | None = None,
         max_mirror_bytes: int | None = DEFAULT_MAX_MIRROR_BYTES,
+        public_key: bytes | None = None,
     ) -> None:
         """``key`` signs each manifest with HMAC-SHA256; keep it off the agent's reach.
 
-        ``max_mirror_bytes`` caps the workspace mirror (``None`` = unlimited).
+        ``max_mirror_bytes`` caps the workspace mirror (``None`` = unlimited). With
+        ``public_key`` (from ``vault_crypto.load_public``) every incident is encrypted to it.
         """
         self.root = Path(root)
         self.key = key or None
         self.max_mirror_bytes = max_mirror_bytes
+        self.public_key = public_key or None
+
+    @property
+    def encrypted(self) -> bool:
+        return self.public_key is not None
 
     def new_incident_id(self) -> str:
         return datetime.now(timezone.utc).strftime("incident-%Y%m%dT%H%M%S%fZ")
@@ -185,6 +200,38 @@ class QuarantineVault:
             mirror.mkdir(exist_ok=True)
             (mirror / "COPY_ERRORS.txt").write_text(f"Workspace mirror incomplete:\n{exc}\n")
 
+    def _mirror_encrypted(self, workspace: Path | None, sealer: IncidentSealer, dst_path: Path) -> None:
+        """Stream the workspace as a tar straight into an encrypted file (never plaintext on disk)."""
+        notes: dict[str, str] = {}
+        src = Path(workspace).resolve() if workspace is not None and Path(workspace).is_dir() else None
+        vault_root = self.root.resolve()
+        if src is not None and self.max_mirror_bytes is not None and _tree_size(src) > self.max_mirror_bytes:
+            notes["SKIPPED.txt"] = f"Workspace mirror skipped: larger than {self.max_mirror_bytes} bytes.\n"
+            src = None
+        errors: list[str] = []
+        with open(dst_path, "wb") as out:
+            writer = sealer.writer("workspace.tar", out)
+            with tarfile.open(fileobj=writer, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+                if src is not None:
+                    tar.add(src, arcname="quarantined_files_snapshot", recursive=False)
+                    for dirpath, dirs, files in os.walk(src, followlinks=False):
+                        dirs[:] = [d for d in dirs if (Path(dirpath) / d).resolve() != vault_root]
+                        for name in [*dirs, *files]:
+                            path = Path(dirpath) / name
+                            arc = "quarantined_files_snapshot/" + path.relative_to(src).as_posix()
+                            try:
+                                tar.add(path, arcname=arc, recursive=False)
+                            except OSError as exc:
+                                errors.append(f"{path}: {exc}")
+                if errors:
+                    notes["COPY_ERRORS.txt"] = "Workspace mirror incomplete:\n" + "\n".join(errors) + "\n"
+                for name, text in notes.items():
+                    info = tarfile.TarInfo("quarantined_files_snapshot/" + name)
+                    data = text.encode()
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            writer.close()
+
     def seal(
         self,
         incident_id: str,
@@ -205,14 +252,24 @@ class QuarantineVault:
         staging = self.root / f".staging-{incident_id}"
         staging.mkdir(mode=0o700)
         try:
-            (staging / "forensic_bundle.json").write_text(
-                json.dumps(forensic_bundle, indent=2, default=str)
-            )
-            (staging / "process_snapshot.json").write_text(
-                json.dumps(process_snapshot, indent=2, default=str)
-            )
-            (staging / "audit.md").write_text(audit_markdown)
-            self._mirror(workspace, staging / "quarantined_files_snapshot")
+            bundle_json = json.dumps(forensic_bundle, indent=2, default=str)
+            snapshot_json = json.dumps(process_snapshot, indent=2, default=str)
+            if self.public_key:
+                sealer = IncidentSealer(self.public_key, incident_id)
+                (staging / KEY_FILE).write_bytes(sealer.key_blob)
+                (staging / "forensic_bundle.json.enc").write_bytes(
+                    sealer.encrypt("forensic_bundle.json", bundle_json.encode())
+                )
+                (staging / "process_snapshot.json.enc").write_bytes(
+                    sealer.encrypt("process_snapshot.json", snapshot_json.encode())
+                )
+                (staging / "audit.md.enc").write_bytes(sealer.encrypt("audit.md", audit_markdown.encode()))
+                self._mirror_encrypted(workspace, sealer, staging / "workspace.tar.enc")
+            else:
+                (staging / "forensic_bundle.json").write_text(bundle_json)
+                (staging / "process_snapshot.json").write_text(snapshot_json)
+                (staging / "audit.md").write_text(audit_markdown)
+                self._mirror(workspace, staging / "quarantined_files_snapshot")
 
             entries = sorted(p for p in staging.rglob("*") if p.is_symlink() or p.is_file())
             file_lines: list[str] = []

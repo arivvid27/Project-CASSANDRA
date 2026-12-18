@@ -209,3 +209,35 @@ def test_ollama_settings_from_env(monkeypatch):
     assert s.prometheus_model == "prometheus-7b-v2.0"
     with pytest.raises(ValueError):
         Settings(audit_num_ctx=10)
+
+
+def test_init_vault_then_decrypt_roundtrip(tmp_path, monkeypatch, capsys):
+    from core import QuarantineVault
+    from core.vault_crypto import load_public
+
+    root = tmp_path / "vault"
+    monkeypatch.setenv("CASSANDRA_VAULT_DIR", str(root))
+    answers = iter(["a long enough passphrase"] * 4)
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(answers))
+    assert main.main(["--init-vault"]) == 0
+    assert main.main(["--init-vault"]) == 2  # never replaces an existing key
+
+    inc = QuarantineVault(root, public_key=load_public(root)).seal(
+        "incident-z", {"telemetry": "x"}, {"processes": []}, "# z (PID 1)\n\n**Verdict:** inconclusive\n"
+    )
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "a long enough passphrase")
+    out = tmp_path / "plain"
+    assert main.main(["--decrypt", str(inc), "--out", str(out)]) == 0
+    assert "inconclusive" in (out / "audit.md").read_text()
+
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "wrong wrong wrong")
+    assert main.main(["--decrypt", str(inc), "--out", str(tmp_path / "plain2")]) == 2
+    assert "wrong passphrase" in capsys.readouterr().err
+
+
+def test_require_encryption_refuses_plaintext_vault(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CASSANDRA_VAULT_DIR", str(tmp_path / "vault"))
+    log = tmp_path / "a.log"
+    log.write_text("")
+    rc = main.main(["--pid", "1", "--telemetry", str(log), "--scorer", "heuristic", "--require-encryption"])
+    assert rc == 2 and "--init-vault" in capsys.readouterr().err

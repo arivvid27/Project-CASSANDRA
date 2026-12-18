@@ -14,6 +14,7 @@ quarantined (or --verify found tampering), 2 usage or setup error.
 from __future__ import annotations
 
 import argparse
+import getpass
 import logging
 import os
 import queue
@@ -34,6 +35,7 @@ from core import (
 )
 from core.audit_engine import NullAuditor
 from core.orchestrator import AgentState
+from core import vault_crypto
 from telemetry.sniffer import Sniffer
 
 
@@ -113,7 +115,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Vault HMAC key for --verify/--verify-chain (default: CASSANDRA_VAULT_KEY_FILE)",
     )
+    p.add_argument(
+        "--init-vault",
+        action="store_true",
+        help="Create the vault encryption key (asks for a passphrase), then exit. Run once",
+    )
+    p.add_argument(
+        "--decrypt",
+        type=Path,
+        metavar="INCIDENT_DIR",
+        help="Decrypt an encrypted incident into --out (asks for the passphrase), then exit",
+    )
+    p.add_argument("--out", type=Path, help="Output directory for --decrypt (must not exist)")
+    p.add_argument(
+        "--require-encryption",
+        action="store_true",
+        help="Refuse to start unless the vault is encrypted (guards against a deleted .vault.json)",
+    )
     args = p.parse_args(argv)
+    if args.decrypt is not None and args.out is None:
+        p.error("--decrypt needs --out")
+    if args.init_vault or args.decrypt is not None:
+        return args
     if args.verify is None and args.verify_chain is None:
         if (args.pid is None) != (args.telemetry is None):
             p.error("--pid and --telemetry must be given together")
@@ -223,8 +246,51 @@ def verify_vault_chain(vault_dir: Path, key: bytes | None = None) -> int:
     return 1 if problems else 0
 
 
+def init_vault_cli(vault_dir: Path) -> int:
+    first = getpass.getpass("New vault passphrase: ")
+    if first != getpass.getpass("Repeat passphrase: "):
+        print("cassandra: passphrases differ", file=sys.stderr)
+        return 2
+    try:
+        fp = vault_crypto.init_vault(vault_dir, first)
+    except (ValueError, FileExistsError) as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 2
+    print(f"Vault {vault_dir} is now encrypted (key fingerprint {fp}).")
+    print("New incidents are encrypted automatically. Lose the passphrase and they are unrecoverable.")
+    return 0
+
+
+def decrypt_incident_cli(incident: Path, out: Path) -> int:
+    root = incident.resolve().parent
+    try:
+        key = vault_crypto.unlock(root, getpass.getpass("Vault passphrase: "))
+        names = vault_crypto.sealed_names(incident)
+        if not names:
+            print(f"cassandra: {incident} has no encrypted files", file=sys.stderr)
+            return 2
+        out.mkdir(parents=True)
+        os.chmod(out, 0o700)
+        try:
+            for name in names:
+                with open(out / name, "xb") as fh:
+                    key.decrypt_to(incident, name, fh)
+                os.chmod(out / name, 0o600)
+        finally:
+            key.lock()
+    except (vault_crypto.VaultCryptoError, OSError) as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 2
+    print(f"Decrypted {', '.join(names)} to {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.init_vault:
+        return init_vault_cli(Settings.from_env().vault_dir)
+    if args.decrypt is not None:
+        return decrypt_incident_cli(args.decrypt, args.out)
     if args.verify is not None or args.verify_chain is not None:
         try:
             key = _key_for_verify(args)
@@ -278,6 +344,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cassandra: telemetry source not found: {', '.join(missing)}", file=sys.stderr)
         return 2
 
+    try:
+        public_key = vault_crypto.load_public(settings.vault_dir)
+    except vault_crypto.VaultCryptoError as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 2
+    if public_key is None and args.require_encryption:
+        print("cassandra: --require-encryption set but the vault has no .vault.json (run --init-vault)", file=sys.stderr)
+        return 2
+    if public_key is None:
+        logging.getLogger("cassandra").warning("Vault is not encrypted; incidents are stored in plaintext (see --init-vault)")
+
     orchestrator = SwarmOrchestrator(
         core=core,
         auditor=NullAuditor()
@@ -294,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             settings.vault_dir,
             key=vault_key,
             max_mirror_bytes=settings.max_mirror_bytes or None,
+            public_key=public_key,
         ),
         max_strikes=settings.max_strikes,
         kill_on_breach=settings.kill_on_breach,

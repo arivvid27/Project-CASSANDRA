@@ -12,7 +12,7 @@ import time
 
 from rich.style import Style
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.css.query import NoMatches
@@ -22,7 +22,9 @@ from textual.widgets import DataTable, Footer, RichLog, Static
 
 from core.orchestrator import AgentInfo, AgentState, SwarmOrchestrator
 from core.quarantine import QuarantineVault
+from core.vault_crypto import VaultKey
 from ui.inspect import FEEDBACK_LINES, InspectScreen, parse_audit
+from ui.vault_view import UnlockScreen, VaultBrowser
 
 STATE_STYLE = {
     AgentState.ACTIVE: "bold green",
@@ -75,6 +77,8 @@ class CassandraApp(App[None]):
         Binding("k", "terminate", "Terminate (SIGKILL)"),
         Binding("v", "verify", "Verify Vault"),
         Binding("i", "inspect", "Inspect"),
+        Binding("b", "browse", "Browse Vault"),
+        Binding("l", "lock", "Lock"),
         Binding("f", "freeze", "Freeze"),
         Binding("q", "quit", "Quit"),
     ]
@@ -85,6 +89,7 @@ class CassandraApp(App[None]):
         pids: list[int],
         refresh_s: float = 0.25,
         health_s: float = 10.0,
+        vault_idle_s: float = 300.0,
     ) -> None:
         super().__init__()
         self.orch = orchestrator
@@ -99,6 +104,12 @@ class CassandraApp(App[None]):
         self._stop_health = threading.Event()
         self._telemetry_pid: int | None = None
         self._timer = None
+        self._idle_timer = None
+        self.vault_idle_s = vault_idle_s
+        self.vkey: VaultKey | None = None  # unlocked vault key; None = locked
+        self.unlock_failures = 0
+        self.unlock_blocked_until = 0.0
+        self._last_input = time.monotonic()
 
     # -- layout ----------------------------------------------------------------
 
@@ -128,6 +139,7 @@ class CassandraApp(App[None]):
         for pid in self.pids:
             table.add_row(str(pid), "", "", "", "", key=str(pid))
         self._timer = self.set_interval(self.refresh_s, self.refresh_view)
+        self._idle_timer = self.set_interval(1.0, self._check_idle)
         self.poll_health()
         self.refresh_view()
 
@@ -210,7 +222,7 @@ class CassandraApp(App[None]):
         if info is None:
             return
         key = (info.pid, info.state, info.phase, info.verdict, info.audit_score, info.risk, info.incident,
-               self._verify_result.get(info.pid))
+               self._verify_result.get(info.pid), self.vkey is not None)
         if key == self._judge_key:
             return
         self._judge_key = key
@@ -232,13 +244,17 @@ class CassandraApp(App[None]):
         if info.phase in ("queued", "judging"):
             t.append("PROMETHEUS  judging...\n", style="yellow")
         elif info.incident:
-            audit = parse_audit(info.incident)
-            score = f" {audit.score}/5" if audit.score else ""
+            audit = parse_audit(info.incident, self.vkey)
+            score = audit.score or info.audit_score
+            score = f" {score}/5" if score else ""
             t.append(f"PROMETHEUS{score}  {audit.verdict or info.verdict}\n", style="bold")
-            lines = audit.feedback.splitlines() or ["(no feedback recorded)"]
-            t.append("\n".join(lines[:FEEDBACK_LINES]) + "\n")
-            if len(lines) > FEEDBACK_LINES:
-                t.append("... full text in Inspect\n", style="dim")
+            if audit.locked:
+                t.append("Feedback is encrypted. Press i to unlock the vault.\n", style="yellow")
+            else:
+                lines = audit.feedback.splitlines() or ["(no feedback recorded)"]
+                t.append("\n".join(lines[:FEEDBACK_LINES]) + "\n")
+                if len(lines) > FEEDBACK_LINES:
+                    t.append("... full text in Inspect\n", style="dim")
         elif info.verdict:
             score = f" {info.audit_score}/5" if info.audit_score else ""
             t.append(f"PROMETHEUS{score}  {info.verdict}\n", style="bold")
@@ -297,15 +313,71 @@ class CassandraApp(App[None]):
         if pid is not None:
             self._act("Freeze", self.orch.freeze_now, pid)
 
+    # -- encrypted vault: unlock, inspect, browse, lock ------------------------------------
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, (events.Key, events.MouseDown)):
+            self._last_input = time.monotonic()
+        await super().on_event(event)
+
+    def _check_idle(self) -> None:
+        if self.vkey is not None and time.monotonic() - self._last_input > self.vault_idle_s:
+            self.lock_vault("idle")
+
+    def lock_vault(self, reason: str = "") -> None:
+        """Zero the key and close every screen that shows decrypted data."""
+        if self.vkey is not None:
+            self.vkey.lock()
+            self.vkey = None
+            self.notify(f"Vault locked{f' ({reason})' if reason else ''}")
+        while isinstance(self.screen, (InspectScreen, VaultBrowser, UnlockScreen)):
+            self.pop_screen()
+        self._judge_key = None
+
+    def _with_vault(self, then) -> None:
+        """Run ``then(vkey)``; asks for the passphrase first if the vault is encrypted and locked."""
+        if not self.orch.vault.encrypted:
+            then(None)
+        elif self.vkey is not None and self.vkey.unlocked:
+            then(self.vkey)
+        else:
+            def unlocked(key: VaultKey | None) -> None:
+                if key is None:
+                    return
+                self.vkey = key
+                self._last_input = time.monotonic()
+                self._judge_key = None
+                then(key)
+
+            self.push_screen(UnlockScreen(self.orch.vault.root), unlocked)
+
+    def open_incident(self, path) -> None:
+        """Open the inspector on an incident (used by the browser and the inspect key)."""
+        pid = next((i.pid for i in self.orch.snapshot() if i.incident == path), 0)
+        if pid == 0:
+            pid = parse_audit(path, self.vkey).pid or 0
+        self._with_vault(lambda key: self.push_screen(InspectScreen(path, pid, self.orch.vault.key, key)))
+
     def action_inspect(self) -> None:
         pid = self.selected
         info = next((i for i in self.orch.snapshot() if i.pid == pid), None) if pid is not None else None
         if info is None or info.incident is None:
             self.notify("No sealed incident for the selected agent", severity="warning")
             return
-        if isinstance(self.screen, InspectScreen):
+        if isinstance(self.screen, (InspectScreen, UnlockScreen)):
             return
-        self.push_screen(InspectScreen(info.incident, info.pid, self.orch.vault.key))
+        self.open_incident(info.incident)
+
+    def action_browse(self) -> None:
+        if isinstance(self.screen, (VaultBrowser, InspectScreen, UnlockScreen)):
+            return
+        self._with_vault(lambda key: self.push_screen(VaultBrowser(self.orch.vault, key)))
+
+    def action_lock(self) -> None:
+        if self.vkey is None:
+            self.notify("Vault is already locked" if self.orch.vault.encrypted else "Vault is not encrypted")
+        else:
+            self.lock_vault("manual")
 
     def action_verify(self) -> None:
         pid = self._need_selection()

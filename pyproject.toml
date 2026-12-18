@@ -5,7 +5,7 @@ description = "Embedded threat-hunting and forensic containment agent for rogue 
 readme = "README.md"
 authors = [{ name = "Wolf", email = "arivvid27@gmail.com" }]
 requires-python = ">=3.12"
-dependencies = ["psutil"]
+dependencies = ["psutil", "cryptography"]
 
 [project.optional-dependencies]
 tui = ["textual"]

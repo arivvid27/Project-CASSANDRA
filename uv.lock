@@ -1018,6 +1018,7 @@ name = "project-cassandra"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "psutil" },
 ]
 
@@ -1037,6 +1038,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography" },
     { name = "laya", marker = "extra == 'laya'" },
     { name = "psutil" },
     { name = "textual", marker = "extra == 'tui'" },

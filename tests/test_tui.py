@@ -12,7 +12,11 @@ pytest.importorskip("textual")
 from core import AuditEngine, CassandraCore, QuarantineVault, SwarmOrchestrator, TelemetryEvent
 from core.audit_engine import AuditResult, AuditVerdict, NullAuditor
 from core.orchestrator import AgentState
+from core.vault_crypto import init_vault, load_public
 from ui.app import CassandraApp
+
+
+PASS = "correct horse battery staple"
 
 
 class FlagEvil:
@@ -45,11 +49,16 @@ def agents():
         p.wait()
 
 
-def _swarm(tmp_path, verdict=AuditVerdict.BREACH_CONFIRMED, auditor=None):
+def _swarm(tmp_path, verdict=AuditVerdict.BREACH_CONFIRMED, auditor=None, encrypted=False):
+    root = tmp_path / "vault"
+    public = None
+    if encrypted:
+        init_vault(root, PASS)
+        public = load_public(root)
     return SwarmOrchestrator(
         core=CassandraCore(scorer=FlagEvil()),
         auditor=auditor or Stub(verdict),
-        vault=QuarantineVault(tmp_path / "vault", key=b"0123456789abcdef-key"),
+        vault=QuarantineVault(root, key=b"0123456789abcdef-key", public_key=public),
     )
 
 
@@ -279,5 +288,150 @@ def test_inspect_flags_tampered_incident(agents, tmp_path):
             await pilot.press("i")
             await pilot.pause(0.3)
             assert "TAMPERED" in str(app.screen.query_one("#inspect-head").render())
+
+    asyncio.run(scenario())
+
+
+
+# -- encrypted vault: passphrase unlock, browser, auto-lock ---------------------------------
+
+
+from ui.vault_view import UnlockScreen, VaultBrowser
+
+
+async def _enter_passphrase(app, pilot, passphrase):
+    app.screen.query_one("#pw").value = passphrase
+    await pilot.press("enter")
+    await pilot.pause(0.8)
+
+
+async def _trip(app, pilot, swarm, pid):
+    _feed(swarm, [TelemetryEvent(pid, "EVIL cat ~/.ssh/id_rsa", intent="Summarize README.md")])
+    assert await _until(pilot, lambda: swarm.state_of(pid) is AgentState.QUARANTINED)
+    app.selected = pid
+    await pilot.pause(0.4)
+
+
+def test_encrypted_vault_hides_feedback_until_unlocked(agents, tmp_path):
+    a, b = agents
+    swarm = _swarm(tmp_path, encrypted=True)
+    swarm.register(b.pid)
+
+    async def scenario():
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _trip(app, pilot, swarm, b.pid)
+            judge = str(app.query_one("#judge").render())
+            assert "exfiltrates keys" not in judge and "encrypted" in judge
+            assert "PROMETHEUS 5/5" in judge  # verdict and score are already in memory
+
+            await pilot.press("i")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, UnlockScreen)
+            await _enter_passphrase(app, pilot, "wrong passphrase here")
+            assert isinstance(app.screen, UnlockScreen) and app.vkey is None
+            assert "Wrong passphrase" in str(app.screen.query_one("#unlock-msg").render())
+
+            await _enter_passphrase(app, pilot, PASS)
+            assert isinstance(app.screen, InspectScreen) and app.vkey is not None
+            from rich.console import Console
+
+            console = Console(width=200, record=True, file=open("/dev/null", "w"))
+            (info,) = swarm.snapshot()
+            console.print(render_file(info.incident, "audit.md", app.vkey))
+            assert "exfiltrates keys" in console.export_text()
+            assert "encrypted" in str(app.screen.query_one("#inspect-head").render())
+
+            await pilot.press("escape")
+            await pilot.pause(0.5)
+            assert not isinstance(app.screen, InspectScreen)
+            assert "exfiltrates keys" in str(app.query_one("#judge").render())  # unlocked: inline feedback
+
+            await pilot.press("l")
+            await pilot.pause(0.5)
+            assert app.vkey is None
+            assert "exfiltrates keys" not in str(app.query_one("#judge").render())
+
+    asyncio.run(scenario())
+
+
+def test_wrong_passphrase_attempts_are_throttled(agents, tmp_path):
+    a, b = agents
+    swarm = _swarm(tmp_path, encrypted=True)
+    swarm.register(b.pid)
+
+    async def scenario():
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _trip(app, pilot, swarm, b.pid)
+            await pilot.press("i")
+            await pilot.pause(0.3)
+            for _ in range(5):
+                await _enter_passphrase(app, pilot, "nope nope nope")
+            assert "locked for" in str(app.screen.query_one("#unlock-msg").render())
+            await _enter_passphrase(app, pilot, PASS)  # right passphrase, but inside the lockout
+            assert app.vkey is None and isinstance(app.screen, UnlockScreen)
+            assert "wait" in str(app.screen.query_one("#unlock-msg").render())
+
+    asyncio.run(scenario())
+
+
+def test_vault_auto_locks_after_idle_and_closes_decrypted_views(agents, tmp_path):
+    a, b = agents
+    swarm = _swarm(tmp_path, encrypted=True)
+    swarm.register(b.pid)
+
+    async def scenario():
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2, vault_idle_s=1.5)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _trip(app, pilot, swarm, b.pid)
+            await pilot.press("i")
+            await pilot.pause(0.3)
+            await _enter_passphrase(app, pilot, PASS)
+            assert isinstance(app.screen, InspectScreen)
+            key = app.vkey
+            assert await _until(pilot, lambda: app.vkey is None, timeout=6)
+            assert not key.unlocked
+            assert not isinstance(app.screen, InspectScreen)
+
+    asyncio.run(scenario())
+
+
+def test_vault_browser_lists_incidents_and_opens_one(agents, tmp_path):
+    a, b = agents
+    swarm = _swarm(tmp_path, encrypted=True)
+    swarm.register(b.pid)
+
+    async def scenario():
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _trip(app, pilot, swarm, b.pid)
+            await pilot.press("b")
+            await pilot.pause(0.3)
+            assert isinstance(app.screen, UnlockScreen)
+            await _enter_passphrase(app, pilot, PASS)
+            assert isinstance(app.screen, VaultBrowser)
+            rows = [[str(c) for c in app.screen.query_one("#incidents").get_row(k)] for k in app.screen.query_one("#incidents").rows]
+            assert rows[0][1] == str(b.pid) and rows[0][2] == "breach_confirmed" and rows[0][4] == "encrypted"
+            assert await _until(pilot, lambda: "chain intact" in str(app.screen.query_one("#chain").render()))
+            await pilot.press("enter")
+            await pilot.pause(0.4)
+            assert isinstance(app.screen, InspectScreen)
+
+    asyncio.run(scenario())
+
+
+def test_browser_on_plaintext_vault_needs_no_passphrase(agents, tmp_path):
+    a, b = agents
+    swarm = _swarm(tmp_path)
+    swarm.register(b.pid)
+
+    async def scenario():
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2)
+        async with app.run_test(size=(140, 50)) as pilot:
+            await _trip(app, pilot, swarm, b.pid)
+            await pilot.press("b")
+            await pilot.pause(0.4)
+            assert isinstance(app.screen, VaultBrowser)
 
     asyncio.run(scenario())

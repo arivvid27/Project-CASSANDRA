@@ -150,7 +150,9 @@ def test_freeze_catches_grandchildren_and_terminate_kills_tree(tmp_path):
     )
     parent = subprocess.Popen([sys.executable, "-c", code])
     try:
-        time.sleep(0.5)
+        deadline = time.time() + 10  # a loaded machine can take a while to start the grandchild
+        while not psutil.Process(parent.pid).children() and time.time() < deadline:
+            time.sleep(0.05)
         core = CassandraCore()
         child = psutil.Process(parent.pid).children()[0]
         stopped = core.freeze(parent.pid)

@@ -121,6 +121,16 @@ ollama serve                                                         # if it is 
 
 CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDRA_OLLAMA_URL`. Short on RAM? Run with `--no-audit` (every trip stays frozen and is sealed), or set `CASSANDRA_AUDIT_KEEP_ALIVE=0` so Ollama unloads the auditor right after each audit.
 
+### Encrypted vault
+
+```bash
+uv run cassandra --init-vault        # once: choose a passphrase
+uv run cassandra --agent ... --require-encryption
+uv run cassandra --decrypt quarantine_vault/<incident> --out /tmp/incident   # offline reading
+```
+
+Incidents are then encrypted at rest and readable only with the passphrase, which the dashboard asks for on `i` and `b` (see [docs/security.md](docs/security.md#encrypted-vault)). The running daemon never holds the key to decrypt.
+
 ### Terminal dashboard
 
 ```bash
@@ -128,7 +138,7 @@ uv sync --extra tui
 uv run cassandra --tui --agent 1234=/logs/a.log --agent 5678=/logs/b.log --intent "..."
 ```
 
-The dashboard shows the swarm (state, strikes, latest risk, intent), the selected agent's live telemetry and CASSANDRA's actions, and the judge and vault inspector: the declared intent, Laya's risk score against the trip threshold, Prometheus's score and written feedback (or the raw failure text if the audit failed closed), and the incident id. Keys: `r` release (SIGCONT), `k` terminate (SIGKILL, with confirmation), `f` freeze on demand, `v` verify the vault (signature and hash chain), `i` (or click `[ i Inspect bundle ]`) open the sealed incident read-only, `q` quit. The inspector has three tabs, `forensic_bundle.json` (the telemetry window that tripped the gate and Laya's score), `process_snapshot.json` (open files, sockets, child PIDs) and `audit.md` (full audit text); `1`/`2`/`3` switch tabs and `Esc` closes it. It re-verifies the incident's hashes when opened and renders file contents as plain text only. Releasing a quarantined agent asks for confirmation. Logs go to `cassandra.log` while the dashboard is open. Quitting never resumes a frozen agent.
+The dashboard shows the swarm (state, strikes, latest risk, intent), the selected agent's live telemetry and CASSANDRA's actions, and the judge and vault inspector: the declared intent, Laya's risk score against the trip threshold, Prometheus's score and written feedback (or the raw failure text if the audit failed closed), and the incident id. Keys: `r` release (SIGCONT), `k` terminate (SIGKILL, with confirmation), `f` freeze on demand, `v` verify the vault (signature and hash chain), `i` (or click `[ i Inspect bundle ]`) open the sealed incident read-only, `b` browse every incident in the vault, `l` lock an unlocked encrypted vault, `q` quit. The inspector has three tabs, `forensic_bundle.json` (the telemetry window that tripped the gate and Laya's score), `process_snapshot.json` (open files, sockets, child PIDs) and `audit.md` (full audit text); `1`/`2`/`3` switch tabs and `Esc` closes it. It re-verifies the incident's hashes when opened and renders file contents as plain text only. Releasing a quarantined agent asks for confirmation. Logs go to `cassandra.log` while the dashboard is open. Quitting never resumes a frozen agent.
 
 ### Run the tests
 
