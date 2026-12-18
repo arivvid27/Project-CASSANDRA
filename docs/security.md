@@ -83,6 +83,10 @@ Run `cassandra --init-vault` once. It asks for a passphrase (12+ characters) and
 - **Downgrade guard.** If `.vault.json` is deleted, a daemon started without `--require-encryption` falls back to plaintext (and logs a warning). Pass `--require-encryption` in production. A corrupt `.vault.json` is a hard error, never a fallback.
 - **Limits.** Python cannot scrub decrypted text from memory; locking zeroes the private-key buffer and drops every reference to decrypted content, but copies may linger until garbage collection. Incident ids, file sizes and timestamps stay visible. Lose the passphrase and the incidents are unrecoverable. An attacker who can replace `.vault.json` with their own public key could read future incidents; keep the vault directory 0700 and pin the key fingerprint printed by `--init-vault`.
 
+## Licensing
+
+The offline license check is a commercial control, not a security boundary: it raises the effort of running unlicensed copies but cannot stop someone editing readable source. Evidence commands (`--verify`, `--verify-chain`, `--decrypt`) never require a license, and mid-run expiry never abandons guarded agents. See [licensing.md](licensing.md).
+
 ## Kernel telemetry (eBPF)
 
 `--ebpf` adds a root helper (`ebpf/cassandra-ebpf`) that reports what guarded processes do in the kernel (see [ebpf.md](ebpf.md)). Security notes:

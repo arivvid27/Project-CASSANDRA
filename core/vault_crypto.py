@@ -25,6 +25,7 @@ import os
 import secrets
 from pathlib import Path
 
+from . import license as license_mod
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -77,6 +78,7 @@ def _meta_path(root: Path) -> Path:
 
 def init_vault(root: Path, passphrase: str) -> str:
     """Create the vault key pair under ``root``. Returns the public-key fingerprint."""
+    license_mod.require("vault_encryption")
     if len(passphrase) < MIN_PASSPHRASE_LEN:
         raise ValueError(f"passphrase must be at least {MIN_PASSPHRASE_LEN} characters")
     root = Path(root)

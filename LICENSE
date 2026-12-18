@@ -7,6 +7,10 @@ Licensed Work:      Project CASSANDRA (including all core orchestration,
                     containment, and forensic telemetry files)
 Change Date:        October 19, 2029
 Change License:     Apache License, Version 2.0
+Licensor Contact:   [ contact information goes here ]
+                    (Institutions and organisations: contact the Licensor to
+                    request a license. See Additional Use Grant, item 4.)
+
 Additional Use Grant:
                     Permitted Use is strictly limited to non-commercial, personal,
                     educational, and academic research use by individual natural 
@@ -19,17 +23,28 @@ Additional Use Grant:
                        "R&D safety tests," or benchmarking.
                     2. Use of this Software by any entity with more than zero (0) 
                        full-time employees or gross revenue exceeding $0.00 USD 
-                       requires a paid, explicit Enterprise Evaluation License or 
-                       Commercial Subscription from the Licensor.
+                       requires a written license from the Licensor: a paid, 
+                       explicit Enterprise Evaluation License or Commercial 
+                       Subscription, or, for institutions under item 4, a written 
+                       institutional license that may be free of charge.
                     3. Any automated compilation or integration of this Software into 
                        corporate development pipelines or production networks is 
                        strictly prohibited.
                     ANTI-SHELL & NON-PROFIT RESTRICTIONS:
-                    4. Non-profit organizations, foundations, open-source consortiums, 
-                       and academic institutions are EXCLUDED from the free tier if 
-                       the research, data, or systems utilizing this Software are 
-                       funded by, shared with, or intended to benefit a commercial 
-                       entity, corporate sponsor, or revenue-generating subsidiary.
+                    4. INSTITUTIONS MUST CONTACT THE LICENSOR. Non-profit organizations, 
+                       foundations, open-source consortiums, and academic institutions 
+                       are not covered by the free use above, but may contact the 
+                       Licensor to request an institutional license. The Licensor 
+                       intends to grant such licenses free of charge to institutions 
+                       whose research, data, and systems utilizing this Software are 
+                       NOT funded by, shared with, or intended to benefit a commercial 
+                       entity, corporate sponsor, or revenue-generating subsidiary. 
+                       Each institutional license is issued in writing, names the 
+                       institution, and may state a scope, a term, and conditions of 
+                       renewal. The Licensor may decline a request, add conditions, or 
+                       charge fees where such a commercial link exists. No use by an 
+                       institution is permitted until its written license has been 
+                       issued by the Licensor.
                     5. If any intellectual property, agent alignment data, or safe 
                        software models developed using Project CASSANDRA are sold, 
                        licensed, or transferred to a commercial entity within 
@@ -41,7 +56,8 @@ Additional Use Grant:
                        undergraduate, or graduate student running the software locally 
                        for personal learning or a classroom demonstration. It explicitly 
                        excludes institutional research labs executing corporate-funded 
-                       grants.
+                       grants. Use by or on behalf of an institution is governed by 
+                       item 4.
                     GOVERNMENT, MILITARY, AND WEAPONS EXCLUSION:
                     7. Sovereign State and Military Restriction: This Software is strictly 
                        prohibited from use by any sovereign government, state agency, 
@@ -68,8 +84,10 @@ Terms
 
 2. Any use of the Licensed Work that does not comply with the Additional Use 
    Grant is prohibited. To use the Licensed Work outside of the Additional Use 
-   Grant, you must obtain a separate commercial license agreement and pay all 
-   applicable fees to the Licensor.
+   Grant, you must obtain a separate license agreement from the Licensor: a 
+   commercial license with all applicable fees, or, for institutions qualifying 
+   under item 4 of the Additional Use Grant, a written institutional license 
+   that may be free of charge.
 
 3. Effective on the Change Date specified above, the Licensor hereby grants 
    you a permanent, worldwide, royalty-free, non-exclusive, irrevocable license 

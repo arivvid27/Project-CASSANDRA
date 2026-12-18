@@ -112,3 +112,7 @@ Not committed, but the gaps visible from the code and [security notes](security.
 ## eBPF
 
 `make -C ebpf` builds the probes and the helper (`ebpf/build/`, git-ignored). `tests/test_ebpf.py` runs everything unprivileged with a fake helper; its real-kernel test is skipped unless the helper is built and runnable as root or via `sudo -n`. To run it as root: `sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf.py`. See [ebpf.md](ebpf.md).
+
+## Licensing
+
+`tests/conftest.py` issues every test a license from a throwaway key. Tests for the license logic itself are in `tests/test_license.py`; use the `licensed(...)` fixture to issue variants (trial, expired, feature-limited). See [licensing.md](licensing.md).

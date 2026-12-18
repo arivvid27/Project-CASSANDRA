@@ -22,6 +22,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core import license as license_mod
+
 log = logging.getLogger("cassandra")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -280,6 +282,10 @@ class EbpfCollector:
     # -- lifecycle -----------------------------------------------------------------------
 
     def start(self, timeout: float = 20.0) -> None:
+        try:
+            license_mod.require("ebpf")
+        except license_mod.LicenseError as exc:
+            raise EbpfError(str(exc)) from exc
         try:
             self._proc = self._popen(
                 self.command,

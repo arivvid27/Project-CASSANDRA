@@ -23,6 +23,7 @@ from pathlib import Path
 
 import psutil
 
+from . import license as license_mod
 from .audit_engine import AuditEngine, AuditResult, AuditVerdict
 from .cassandra_core import (
     CassandraCore,
@@ -108,6 +109,7 @@ class SwarmOrchestrator:
         kill_on_breach: bool = False,
         max_pending_audits: int = 0,
     ) -> None:
+        license_mod.require()  # no valid license, no guard
         if max_strikes < 0:
             raise ValueError("max_strikes must be >= 0")
         if max_pending_audits < 0:
@@ -244,6 +246,7 @@ class SwarmOrchestrator:
         """Pin ``pid``'s identity (create time) so a recycled PID is never signalled."""
         with self._lock:
             if pid not in self._identity:  # pin once; never re-pin a recycled PID
+                license_mod.check_agent_count(len(self._identity) + 1)
                 self._identity[pid] = pin_process(pid)
             self._info_locked(pid)
 

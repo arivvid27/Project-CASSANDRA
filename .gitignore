@@ -238,3 +238,9 @@ live_swarm_stream.log
 quarantine_vault/
 forensics/
 forensics_case_PID_*/
+# License signing material, issued licenses and the vendor-side generator stay out of the repo
+tools/license_gen.py
+signing.key
+*.signing.key
+*.license.json
+issued.jsonl

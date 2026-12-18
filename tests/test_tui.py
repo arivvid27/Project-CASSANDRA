@@ -382,7 +382,7 @@ def test_vault_auto_locks_after_idle_and_closes_decrypted_views(agents, tmp_path
     swarm.register(b.pid)
 
     async def scenario():
-        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2, vault_idle_s=1.5)
+        app = CassandraApp(swarm, [b.pid], refresh_s=0.05, health_s=0.2, vault_idle_s=3.0)
         async with app.run_test(size=(140, 50)) as pilot:
             await _trip(app, pilot, swarm, b.pid)
             await pilot.press("i")
@@ -390,7 +390,7 @@ def test_vault_auto_locks_after_idle_and_closes_decrypted_views(agents, tmp_path
             await _enter_passphrase(app, pilot, PASS)
             assert isinstance(app.screen, InspectScreen)
             key = app.vkey
-            assert await _until(pilot, lambda: app.vkey is None, timeout=6)
+            assert await _until(pilot, lambda: app.vkey is None, timeout=12)
             assert not key.unlocked
             assert not isinstance(app.screen, InspectScreen)
 

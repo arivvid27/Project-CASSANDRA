@@ -20,9 +20,9 @@ PASS = "correct horse battery staple"
 SECRET = "SECRET-TOKEN-ssh-rsa-AAAA"
 
 
-@pytest.fixture(scope="module")
-def vault_root(tmp_path_factory):
-    root = tmp_path_factory.mktemp("encvault")
+@pytest.fixture
+def vault_root(tmp_path):
+    root = tmp_path / "encvault"
     init_vault(root, PASS)
     return root
 

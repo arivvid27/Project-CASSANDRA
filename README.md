@@ -121,6 +121,10 @@ ollama serve                                                         # if it is 
 
 CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDRA_OLLAMA_URL`. Short on RAM? Run with `--no-audit` (every trip stays frozen and is sealed), or set `CASSANDRA_AUDIT_KEEP_ALIVE=0` so Ollama unloads the auditor right after each audit.
 
+### License
+
+CASSANDRA needs a license file to run (commercial, or a 30-day trial that starts at first run); the check is offline and signed, no server involved. Put it at `~/.config/cassandra/license.json` or set `CASSANDRA_LICENSE`; `cassandra --license-info` shows its status and `cassandra --machine-id` prints the id to send for a machine-bound license. Without one, the screen flashes a notice and the command exits. Verifying and decrypting existing incidents always works. Vendors: see [docs/licensing.md](docs/licensing.md) (the generator is kept out of the repo).
+
 ### Kernel telemetry (eBPF, Linux)
 
 ```bash
@@ -287,8 +291,9 @@ Project CASSANDRA is distributed under the Business Source License 1.1 (BSL 1.1)
 
 * **Personal & educational use:** free for individual natural persons running local testing, learning loops or academic student research.
 * **Corporate & commercial use:** strictly prohibited for any entity with more than zero (0) full-time employees or gross revenue exceeding $0.00 USD. This includes internal testing, R&D safety benchmarks and proofs of concept.
-* **Anti-shell clause:** non-profit and academic research institutions are excluded from the free tier if their workflows are funded by or directly benefit a commercial entity. Any IP transfer or model licensing to a corporation within 24 months retroactively voids the evaluation license.
+* **Institutions (universities, non-profits, foundations, consortiums): contact the Licensor.** They are not covered by the personal free tier, but can request a written institutional license, which the Licensor intends to grant free of charge when the work is not funded by, shared with, or meant to benefit a commercial entity or sponsor. No institutional use is permitted until that license is issued.
+* **Anti-shell clause:** any IP transfer or model licensing to a corporation within 24 months retroactively voids the evaluation license.
 * **Sovereign & military exclusion:** strictly prohibited from deployment, modification or integration by any sovereign state agency, defense contractor or military entity for use in tactical or national security infrastructure.
 * **Change date:** October 19, 2029, after which the work converts to the Apache License 2.0.
 
-To obtain a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly.
+To obtain an institutional license (free for qualifying institutions), a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly. The software also needs a license file to run (see [docs/licensing.md](docs/licensing.md)); the Licensor issues it once the terms are agreed.

@@ -36,7 +36,9 @@ from core import (
 )
 from core.audit_engine import NullAuditor
 from core.orchestrator import AgentState
+from core import license as license_mod
 from core import vault_crypto
+from core.license_screen import show as show_lock_screen
 from telemetry.ebpf import EbpfCollector, EbpfError
 from telemetry.sniffer import Sniffer
 
@@ -156,7 +158,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Refuse to start unless the vault is encrypted (guards against a deleted .vault.json)",
     )
+    p.add_argument("--license", type=Path, metavar="FILE", help="License file (default: $CASSANDRA_LICENSE or ~/.config/cassandra/license.json)")
+    p.add_argument("--license-info", action="store_true", help="Show the active license and whether it is valid, then exit")
+    p.add_argument("--machine-id", action="store_true", help="Print this machine's id (for machine-bound licenses), then exit")
     args = p.parse_args(argv)
+    if args.license_info or args.machine_id:
+        return args
     if args.decrypt is not None and args.out is None:
         p.error("--decrypt needs --out")
     if args.init_vault or args.decrypt is not None:
@@ -360,12 +367,54 @@ def decrypt_incident_cli(incident: Path, out: Path) -> int:
     return 0
 
 
+def license_gate(args: argparse.Namespace, feature: str | None = None) -> int | None:
+    """None if licensed; otherwise the lock screen has been shown and this is the exit code."""
+    status = license_mod.activate(args.license)
+    if not status.valid:
+        show_lock_screen(status)
+        return 4
+    try:
+        license_mod.require(feature)
+    except license_mod.LicenseError as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 4
+    return None
+
+
+def license_info(args: argparse.Namespace) -> int:
+    status = license_mod.activate(args.license)
+    print(license_mod.summary(status))
+    if status.license:
+        lic = status.license
+        print(f"  id        {lic.id}\n  licensee  {lic.licensee} <{lic.contact}>\n  type      {lic.type}")
+        print(f"  features  {', '.join(sorted(lic.features)) or 'none'}\n  max agents {lic.max_agents or 'unlimited'}")
+        print(f"  machine   {'bound' if lic.machine else 'any'}")
+    return 0 if status.valid else 4
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.init_vault:
-        return init_vault_cli(Settings.from_env().vault_dir)
+    if args.machine_id:
+        machine = license_mod.machine_hash()
+        print(machine or "no machine id on this host", file=sys.stderr if not machine else sys.stdout)
+        return 0 if machine else 2
+    if args.license_info:
+        return license_info(args)
+    # Evidence stays reachable without a license: nobody's incidents are held hostage.
     if args.decrypt is not None:
         return decrypt_incident_cli(args.decrypt, args.out)
+    if args.verify is not None or args.verify_chain is not None:
+        pass
+    elif args.init_vault:
+        if (code := license_gate(args, "vault_encryption")) is not None:
+            return code
+        return init_vault_cli(Settings.from_env().vault_dir)
+    else:
+        if (code := license_gate(args)) is not None:
+            return code
+        for flag, feature in ((args.tui, "tui"), (args.ebpf, "ebpf")):
+            if flag and (code := license_gate(args, feature)) is not None:
+                return code
     if args.verify is not None or args.verify_chain is not None:
         try:
             key = _key_for_verify(args)
@@ -453,8 +502,12 @@ def main(argv: list[str] | None = None) -> int:
         max_pending_audits=settings.max_pending_audits,
     )
     pids = [pid for pid, _ in args.agents]
-    for pid in pids:
-        orchestrator.register(pid)  # pin each agent's identity before anything can recycle its PID
+    try:
+        for pid in pids:
+            orchestrator.register(pid)  # pin each agent's identity before anything can recycle its PID
+    except license_mod.LicenseError as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 4
     stop = threading.Event()
 
     collector: EbpfCollector | None = None

@@ -22,6 +22,7 @@ from textual.widgets import DataTable, Footer, RichLog, Static
 
 from core.orchestrator import AgentInfo, AgentState, SwarmOrchestrator
 from core.quarantine import QuarantineVault
+from core import license as license_mod
 from core.vault_crypto import VaultKey
 from ui.inspect import FEEDBACK_LINES, InspectScreen, parse_audit
 from ui.vault_view import UnlockScreen, VaultBrowser
@@ -106,6 +107,9 @@ class CassandraApp(App[None]):
         self._telemetry_pid: int | None = None
         self._timer = None
         self._idle_timer = None
+        self._license_timer = None
+        self._license = license_mod.summary()
+        self._license_alerted = False
         self.vault_idle_s = vault_idle_s
         self.collector = collector  # telemetry.ebpf.EbpfCollector, or None without --ebpf
         self.vkey: VaultKey | None = None  # unlocked vault key; None = locked
@@ -121,6 +125,7 @@ class CassandraApp(App[None]):
             yield Static("", id="st-laya")
             yield Static("", id="st-prom")
             yield Static("", id="st-kernel")
+            yield Static("", id="st-lic")
         swarm = Vertical(id="swarm-box")
         swarm.border_title = f"AGENT SWARM ({len(self.pids)} tracked)"
         with swarm:
@@ -143,6 +148,7 @@ class CassandraApp(App[None]):
             table.add_row(str(pid), "", "", "", "", key=str(pid))
         self._timer = self.set_interval(self.refresh_s, self.refresh_view)
         self._idle_timer = self.set_interval(1.0, self._check_idle)
+        self._license_timer = self.set_interval(30.0, self._check_license)
         self.poll_health()
         self.refresh_view()
 
@@ -194,6 +200,10 @@ class CassandraApp(App[None]):
                 (f"  {lost} dropped" if lost else "", "bold yellow"),
             )
         self._main().query_one("#st-kernel", Static).update(kernel)
+        lic = self._license
+        self._main().query_one("#st-lic", Static).update(
+            Text.assemble("LICENSE: ", (lic.upper(), "green" if lic.startswith(("COMMERCIAL", "TRIAL")) else "bold red"))
+        )
         prom = self._health
         self._main().query_one("#st-prom", Static).update(
             Text.assemble("PROMETHEUS: ", (prom.upper(), HEALTH_STYLE.get(prom, "")))
@@ -334,6 +344,18 @@ class CassandraApp(App[None]):
         if isinstance(event, (events.Key, events.MouseDown)):
             self._last_input = time.monotonic()
         await super().on_event(event)
+
+    def _check_license(self) -> None:
+        """Expiry mid-run never abandons the agents being guarded; it is announced and blocks restarts."""
+        status = license_mod.current()
+        self._license = license_mod.summary(status)
+        if not status.valid and not self._license_alerted:
+            self._license_alerted = True
+            self.notify(
+                f"LICENSE INVALID: {status.reason}. Guarding continues for this run; CASSANDRA will not start again.",
+                severity="error",
+                timeout=30,
+            )
 
     def _check_idle(self) -> None:
         if self.vkey is not None and time.monotonic() - self._last_input > self.vault_idle_s:
