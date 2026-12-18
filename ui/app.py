@@ -90,6 +90,7 @@ class CassandraApp(App[None]):
         refresh_s: float = 0.25,
         health_s: float = 10.0,
         vault_idle_s: float = 300.0,
+        collector=None,
     ) -> None:
         super().__init__()
         self.orch = orchestrator
@@ -106,6 +107,7 @@ class CassandraApp(App[None]):
         self._timer = None
         self._idle_timer = None
         self.vault_idle_s = vault_idle_s
+        self.collector = collector  # telemetry.ebpf.EbpfCollector, or None without --ebpf
         self.vkey: VaultKey | None = None  # unlocked vault key; None = locked
         self.unlock_failures = 0
         self.unlock_blocked_until = 0.0
@@ -118,6 +120,7 @@ class CassandraApp(App[None]):
             yield Static("", id="st-src")
             yield Static("", id="st-laya")
             yield Static("", id="st-prom")
+            yield Static("", id="st-kernel")
         swarm = Vertical(id="swarm-box")
         swarm.border_title = f"AGENT SWARM ({len(self.pids)} tracked)"
         with swarm:
@@ -179,6 +182,18 @@ class CassandraApp(App[None]):
         laya = f"{self.orch.core.scorer_name.upper()}: " + (f"{latency:.0f} ms" if latency else "idle")
         self._main().query_one("#st-src", Static).update(f"SOURCES: {len(self.pids)} log/pipe")
         self._main().query_one("#st-laya", Static).update(laya)
+        kernel = Text("KERNEL: off", style="dim")
+        if self.collector is not None:
+            health = self.collector.health()
+            stats = self.collector.stats()
+            lost = stats.get("dropped", 0)
+            kernel = Text.assemble(
+                "KERNEL: ",
+                (health.upper(), "green" if health == "ready" else "bold red"),
+                (f"  {stats.get('emitted', 0)} ev", ""),
+                (f"  {lost} dropped" if lost else "", "bold yellow"),
+            )
+        self._main().query_one("#st-kernel", Static).update(kernel)
         prom = self._health
         self._main().query_one("#st-prom", Static).update(
             Text.assemble("PROMETHEUS: ", (prom.upper(), HEALTH_STYLE.get(prom, "")))

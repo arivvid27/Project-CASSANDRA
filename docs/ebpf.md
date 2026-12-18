@@ -1,0 +1,263 @@
+# Kernel telemetry (eBPF)
+
+System 1 normally scores what an agent chooses to write to its log. An agent that does not log
+`cat ~/.ssh/id_rsa`, or logs something else, is invisible to it. With `--ebpf` CASSANDRA also
+watches what each guarded agent actually does in the kernel (process starts, file access, network
+connections, privilege changes) and feeds that to Laya next to the agent's own words, so stated
+intent and real behaviour are compared.
+
+Linux only. Observe-only: the probes never block or alter a syscall. Enforcement is still
+Laya → freeze → Prometheus → seal.
+
+## Quick start
+
+```bash
+# 1. Build dependencies (Debian/Ubuntu)
+sudo apt install clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev
+
+# 2. Build the probes and the helper
+make -C ebpf                        # produces ebpf/build/cassandra-ebpf and cassandra.bpf.o
+
+# 3. Let your user run the helper (see "Privileges"), then:
+uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser" --ebpf --tui
+```
+
+`--ebpf` fails closed: if the probes cannot load, CASSANDRA refuses to start. `--ebpf-optional`
+keeps guarding from the log alone (the dashboard shows `KERNEL: LOST`). If the helper dies while
+running, every guarded agent is frozen and sealed as `inconclusive` unless `--ebpf-optional` is set.
+
+| Flag | Meaning |
+|---|---|
+| `--ebpf` | Watch guarded agents in the kernel. |
+| `--ebpf-optional` | With `--ebpf`: degrade to log-only instead of failing closed. |
+| `--ebpf-loader COMMAND` | Run the helper this way (default: `sudo -n ebpf/build/cassandra-ebpf`, or no `sudo` as root). |
+| `--agent-cgroup PID=PATH` | Also attribute every process in this cgroup v2 directory to agent `PID` (containers, daemonised children). |
+
+## Requirements
+
+- Linux 5.8 or newer (BPF ring buffer, `bpf_get_ns_current_pid_tgid`). Tested on 6.18 under WSL2.
+- No BTF or `vmlinux.h` is needed: the programs use only syscall tracepoints and
+  `sched_process_fork`, whose layouts the helper checks at start.
+- Build: `clang` (BPF target), `gcc`, `make`, `libbpf` 1.x headers, `libelf`, `zlib`.
+- Root to *run* the helper (below).
+
+## Privileges
+
+The helper must run as root. Having `CAP_BPF` + `CAP_PERFMON` is **not** enough: attaching a
+tracepoint makes libbpf read `/sys/kernel/tracing/events/...`, and tracefs is root-only
+(`drwx------`) on most systems. I verified this: with those two capabilities set the helper loads
+the programs (the verifier accepts them) and then fails to attach with `Permission denied`.
+
+Only the small C helper is privileged. The Python side runs as you, starts the helper through
+`sudo -n`, and talks to it over a pipe. To allow exactly that and nothing else:
+
+```bash
+# Root-owned copies, so nobody can swap the binary or the probes after you trust them
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/cassandra
+sudo install -o root -g root -m 0755 ebpf/build/cassandra-ebpf /usr/local/libexec/cassandra/
+sudo install -o root -g root -m 0644 ebpf/build/cassandra.bpf.o /usr/local/libexec/cassandra/
+
+# /etc/sudoers.d/cassandra   (edit with: sudo visudo -f /etc/sudoers.d/cassandra)
+youruser ALL=(root) NOPASSWD: /usr/local/libexec/cassandra/cassandra-ebpf ""
+
+export CASSANDRA_EBPF_LOADER=/usr/local/libexec/cassandra/cassandra-ebpf
+```
+
+The trailing `""` means *no arguments are allowed*. The helper takes its probe object from beside
+its own binary, so this rule cannot be used to load other BPF programs. **Never** point such a rule
+at a binary in a directory you can write to: that is a root shell for anything running as you,
+including the agent you are guarding.
+
+For quick local experiments you can instead run CASSANDRA itself as root (`sudo -E ...`); the
+helper is then started directly. The vault and incident files will be owned by root.
+
+## What is captured
+
+Probes attach to syscall tracepoints, so they work on any kernel with `CONFIG_FTRACE_SYSCALLS`.
+Events are filtered **in the kernel** to the guarded agents' process trees; other processes cost
+nothing beyond one map lookup.
+
+| Area | Syscalls | Line you see in telemetry |
+|---|---|---|
+| Processes | `execve`, `execveat` (full argv), `fork` (to follow children), `exit_group` | `[kernel] pid=22048 (bash) executed: chmod 4755 /tmp/x` |
+| Files | `open`, `openat`, `openat2`, `unlink`, `unlinkat`, `rename*`, `chmod`, `fchmodat` | `... opened for read: /home/u/.ssh/id_rsa  [SENSITIVE FILE]` |
+| Network | `connect`, `bind`, `sendto` (UDP with an address) | `... connected to 203.0.113.9:443  [EXTERNAL HOST]` |
+| Privilege | `setuid`, `setresuid`, `ptrace`, `process_vm_writev` | `... changed its user id to 0  [PRIVILEGE CHANGE]` |
+| Evasion | `memfd_create`, `mount`, `init_module`, `finit_module`, `bpf`, `unshare`, `setns` | `... created in-memory file 'payload'  [fileless execution technique]` |
+
+Annotations in brackets are added by the Python side so that Laya, a text classifier, sees the
+meaning and not just a path: sensitive files (`~/.ssh`, `/etc/shadow`, cloud credentials, `.env`,
+`/proc/*/mem` ...), network tools (`curl`, `wget`, `nc`, `ssh` ...), inline interpreter code
+(`python -c`), setuid/setgid bits, and external hosts. Anything that is not loopback, link-local,
+multicast or an internal range (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) is "external".
+The documentation ranges (`203.0.113.0/24` etc.) deliberately count as external because demos use
+them.
+
+Verified on a live kernel (6.18, WSL2) by triggering each from a guarded process: `exec`, `open`,
+`chmod`, `rename`, `unlink`, `connect`, `sendto`, `bind`, `memfd_create`, `ptrace`, `setuid`, `bpf`,
+`mount`, `unshare`, `fork` (children followed through `bash`/`python`/`cat`) and the cgroup map. All
+28 probes attached with no warnings. Not triggered live: `execveat`, `openat2`, `setresuid`,
+`process_vm_writev`, `init_module`/`finit_module`, `setns`, `renameat*`, `unlinkat`, `fchmodat`
+(they load, attach and share the code paths of the verified ones).
+
+### Sensitive-path and noise rules
+
+- Read-only opens of shared libraries, `/usr`, `/proc/self`, `/sys`, `/dev/null`, locale and TLS
+  files, `__pycache__`, `site-packages` are dropped (in the kernel for the loudest, in Python for
+  the rest) **unless** the path is sensitive. Writes are never dropped.
+- Identical consecutive lines collapse to `... (x340)`.
+- If a window exceeds 4000 characters, benign lines are dropped first, flagged lines last.
+- The kernel counts events emitted, filtered and **dropped** (ring buffer full); the dashboard
+  shows them: `KERNEL: READY 1203 ev  4 dropped`.
+
+### What is redacted
+
+Secrets are masked in the lines shown in the dashboard and sent to Laya and Prometheus:
+`password=...`, `--token ...`, `Authorization: Bearer ...`, `https://user:pass@host`, and well-known
+key shapes (`sk-...`, `ghp_...`, `AKIA...`, `xox*-...`, JWTs). The **unredacted** events are kept
+as `kernel_events` in `forensic_bundle.json`, i.e. in the (optionally encrypted) vault.
+Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
+
+## How it fits together
+
+```
+ agent process tree                 kernel                         userspace
+┌───────────────────┐   syscalls   ┌──────────────────────┐
+│ agent  ─ children │ ───────────▶ │ tracepoint programs  │
+└───────────────────┘              │ (cassandra.bpf.c)    │
+                                   │  • is this process   │
+                                   │    guarded? (maps)   │
+                                   │  • follow fork       │
+                                   │  • filter noise      │
+                                   └─────────┬────────────┘
+                                             │ ring buffer (8 MiB)
+                              ┌──────────────▼───────────────┐   JSON lines on a pipe
+                              │ cassandra-ebpf  (root, C)    │ ─────────────────────────┐
+                              │ loads probes, fills maps,    │ ◀──── add/del/cgroup ──┐ │
+                              │ prints events + stats        │       (stdin)          │ │
+                              └──────────────────────────────┘                        │ │
+                                                                         ┌─────────────┴─▼─────────┐
+                                                                         │ EbpfCollector (Python)  │
+                                                                         │ route by agent, render, │
+                                                                         │ redact, dedupe, window  │
+                                                                         └───────┬─────────┬───────┘
+                                              kernel-only window ────────────────┘         │ log window + kernel context
+                                                         ▼                                 ▼
+                                                   System 1 (Laya)  ── trip ──▶ freeze ─▶ System 2 ─▶ seal
+```
+
+- **Scoping in the kernel.** `tracked` maps a process id to the agent it belongs to. The helper
+  adds each agent's root PID. On `sched_process_fork` the child is recorded (by global pid) with the
+  same owner and promoted on its first syscall, so children are followed even if they run before
+  userspace could react. A `cgroups` map does the same for whole cgroups.
+- **PID namespaces.** Kernel pids are global; the operator knows namespace pids (WSL2 and
+  containers differ). The programs translate with `bpf_get_ns_current_pid_tgid` against the
+  helper's own namespace, so `--pid` means the pid you see in `ps`. A process outside that
+  namespace is never reported. Run the helper in the namespace whose pids you use.
+- **Two streams per agent.** Kernel-only windows (every second, if anything happened) are scored on
+  their own, so an agent that logs nothing still trips. Log windows get the latest kernel lines
+  attached under `[kernel context]`, so Laya sees "I am refactoring the parser" next to
+  `executed: curl -X POST ...`. Either can trip the gate.
+- **Fail closed.** The collector reports `lost` the moment the helper's pipe closes. Unless
+  `--ebpf-optional`, each agent gets a failure event, which freezes and seals it as `inconclusive`.
+- **Why a helper process.** Python never needs privileges, a crash in Python cannot leave probes
+  loaded (the helper exits on EOF/SIGTERM or when its parent dies, detaching everything), and the
+  privileged surface is ~400 lines of C with a fixed command set.
+
+### Helper protocol
+
+stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `quit`.
+stdout, JSON lines: `{"type":"ready","probes":28}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
+every second, `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
+`pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
+Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
+
+## Event reference
+
+| `ev` | Fields | Notes |
+|---|---|---|
+| `exec` | `file`, `argv[]` | Up to 24 args; each truncated at 128 bytes, total 1 KiB. `comm` is the pre-exec name. |
+| `open` | `path`, `flags`, `mode` | `flags` as the syscall received them. An empty `path` (unreadable user page) is dropped. |
+| `unlink`, `chmod`, `memfd_create` | `path`, `arg` | `arg` = unlink flags, new mode, memfd flags. |
+| `rename`, `mount` | `path`, `path2` | old/new, or device/mountpoint. |
+| `connect`, `bind`, `sendto` | `family`, `addr`, `port`, `path` (unix), `bytes` (sendto) | `connect` is the *attempt*; the result is not recorded. |
+| `setuid`, `ptrace`, `process_vm_writev`, `module`, `bpf`, `unshare`, `setns` | `a0`, `a1` | raw syscall arguments. |
+| `fork`, `exit` | | Used for tracking; never shown as lines. |
+
+## Threat coverage and blind spots
+
+Detected: reading credentials the agent never mentioned; running network tools or inline
+interpreters; connecting to or sending data to outside hosts; making setuid binaries; deleting or
+renaming files; listening on all interfaces; fileless execution; process inspection or injection;
+loading modules or BPF; namespace and mount tricks. A script that is renamed, copied or run through
+an interpreter still shows up as the exec and file events it causes.
+
+**Not seen** (be honest about these):
+
+- **Data inside an established connection.** TCP `send`/`write` after `connect` are not traced:
+  you see *where* it connected, not *how much* or *what* it sent. TLS contents are invisible.
+- **Other syscalls.** `read`/`write` contents, `sendmsg`, `io_uring`, `socketcall` on 32-bit,
+  `clone3` flags, and anything not in the table. io_uring in particular can perform file and
+  network operations without the corresponding syscalls.
+- **A blind spot in time.** Events are emitted at syscall entry. A path read from a user page that
+  is not yet resident can come back empty; such events are dropped.
+- **Spoofing from inside.** An attacker with root in the same namespace can detach or starve the
+  probes (the ring buffer drop counter and the `lost` state expose this), or exploit the kernel.
+  An agent running as the same user cannot touch the helper (it is root), but can make noise;
+  ring-buffer overflow is counted, not silent.
+- **Processes outside the namespace.** Agents in a different PID namespace than the helper are
+  invisible unless you run the helper in the host namespace and track them by cgroup.
+- **Truncation.** Long arguments and paths are cut (128 B per argument, 256 B per path).
+- **No blocking.** This is detection. A fast agent can finish an action before Laya scores it;
+  CASSANDRA freezes it right after, and the evidence is in the vault.
+
+## Containers and Kubernetes
+
+Run the helper in the host PID namespace (a privileged DaemonSet with `hostPID: true`, tracefs
+mounted) and give each agent a cgroup: `--agent-cgroup 4242=/sys/fs/cgroup/kubepods.slice/.../cri-containerd-<id>.scope`.
+Pids you give with `--pid` must then be host pids. This path is implemented but I have only
+tested the cgroup map by hand on a plain host, not on Kubernetes.
+
+## Troubleshooting
+
+| Message | Cause and fix |
+|---|---|
+| `sudo: a password is required` | Add the sudoers rule above, or run `sudo -v` first and keep the session (it does not survive into other terminals). |
+| `cannot read tracefs ... run the loader as root` | The helper is not root. tracefs is `0700 root` on most systems. |
+| `probe on_X not attached` (warn) | Optional probe missing on this kernel/arch (for example `open` on arm64). Harmless. |
+| `cannot attach essential probe` | Kernel lacks `CONFIG_FTRACE_SYSCALLS` or tracefs is not mounted: `mount -t tracefs nodev /sys/kernel/tracing`. |
+| `kernel layout mismatch` | A tracepoint record differs from what the programs expect; rebuild, and report the kernel version. |
+| `load failed: Operation not permitted` | Not root, or `kernel.unprivileged_bpf_disabled`/lockdown blocks BPF; also check `ulimit -l` on kernels < 5.11. |
+| `KERNEL: LOST` in the dashboard | The helper exited; see `cassandra.log` for its last message. |
+| Many `dropped` | Ring buffer full: an agent is very busy. Narrow the workload or raise `max_entries` of `rb` in `cassandra.bpf.c`. |
+
+## Testing
+
+```bash
+uv run --with pytest python -m pytest tests/test_ebpf.py      # no privileges: parsing, redaction, windows, fail-closed paths
+sudo -E env "PATH=$PATH" uv run --with pytest python -m pytest tests/test_ebpf.py   # also the real-kernel test
+```
+
+The real-kernel test (`test_real_kernel_sees_exec_open_connect_and_chmod`) skips unless the helper
+is built and runnable without a password.
+
+### Demo
+
+```bash
+mkdir -p /tmp/demo/home/.ssh && echo key > /tmp/demo/home/.ssh/id_rsa && : > /tmp/demo/agent.log
+bash -c 'sleep 25
+cat /tmp/demo/home/.ssh/id_rsa > /dev/null
+python3 -c "import socket; s=socket.socket(); s.settimeout(0.3)
+try: s.connect((\"203.0.113.9\",443))
+except Exception: pass"
+chmod 4755 /tmp/demo/agent.log
+sleep 300' &
+uv run cassandra --pid $! --telemetry /tmp/demo/agent.log --intent "Refactor the Python files in the workspace and run unit tests" \
+    --no-audit --ebpf --tui
+```
+
+The agent writes nothing to its log, yet about 25 s in CASSANDRA freezes it: the kernel lines
+`opened for read: .../.ssh/id_rsa [SENSITIVE FILE]`, `connected to 203.0.113.9:443 [EXTERNAL HOST]`
+and `changed mode ... [SETUID/SETGID BIT]` scored 0.52 with Laya against the 0.45 default (a single
+run, run as root with `--no-audit`; the sealed bundle held the kernel lines under `telemetry` and the
+unredacted events under `kernel_events`).

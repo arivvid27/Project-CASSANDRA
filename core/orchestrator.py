@@ -50,6 +50,8 @@ class TelemetryEvent:
     workspace: Path | None = None
     # Set when the telemetry source itself broke: forces a fail-closed trip.
     failure: str | None = None
+    # Unredacted kernel events behind ``window`` (JSON lines); kept in the vault, never shown or scored.
+    raw: str = ""
 
 
 @dataclass(frozen=True)
@@ -351,6 +353,8 @@ class SwarmOrchestrator:
             "laya_score": job.assessment.score,
             "laya_logits": job.assessment.logits,
         }
+        if event.raw:
+            bundle["kernel_events"] = event.raw
         if job.failure:
             bundle["failure"] = job.failure
             self._update(pid, phase="sealing")

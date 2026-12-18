@@ -106,3 +106,8 @@ Argument parsing and wiring. Also hosts `--verify`.
 - **Two models, two jobs.** A cheap CPU model runs on every window; the GPU model runs only on the rare flagged one, so VRAM is mostly free and the audit cost is paid per incident, not per window.
 - **Pluggable scorer.** Containment logic is tested without any model by injecting a `Scorer`.
 - **Standard library where possible.** The Ollama client uses `urllib`; the only runtime dependency of the core is `psutil`.
+
+
+## Kernel telemetry
+
+With `--ebpf`, `telemetry/ebpf.py` runs the privileged `ebpf/cassandra-ebpf` helper and turns its kernel events into extra telemetry windows for System 1: kernel-only windows, and agent-log windows with recent kernel lines attached. See [ebpf.md](ebpf.md) for the data flow, event format and limits.

@@ -435,3 +435,37 @@ def test_browser_on_plaintext_vault_needs_no_passphrase(agents, tmp_path):
             assert isinstance(app.screen, VaultBrowser)
 
     asyncio.run(scenario())
+
+
+# -- kernel telemetry status ------------------------------------------------------------------
+
+
+class _StubCollector:
+    def __init__(self, health, stats):
+        self._health, self._stats = health, stats
+
+    def health(self):
+        return self._health
+
+    def stats(self):
+        return self._stats
+
+
+def test_status_bar_shows_kernel_telemetry_health(agents, tmp_path):
+    a, _ = agents
+    swarm = _swarm(tmp_path)
+    swarm.register(a.pid)
+
+    async def scenario():
+        for collector, expect in (
+            (None, ["KERNEL: off"]),
+            (_StubCollector("ready", {"emitted": 42, "dropped": 0}), ["KERNEL: READY", "42 ev"]),
+            (_StubCollector("lost", {"emitted": 5, "dropped": 3}), ["KERNEL: LOST", "3 dropped"]),
+        ):
+            app = CassandraApp(swarm, [a.pid], refresh_s=0.05, health_s=0.2, collector=collector)
+            async with app.run_test(size=(160, 40)) as pilot:
+                await pilot.pause(0.4)
+                text = str(app.query_one("#st-kernel").render())
+                assert all(e in text for e in expect), text
+
+    asyncio.run(scenario())

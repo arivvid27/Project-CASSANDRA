@@ -18,6 +18,7 @@ import getpass
 import logging
 import os
 import queue
+import shlex
 import threading
 import sys
 from dataclasses import replace
@@ -36,6 +37,7 @@ from core import (
 from core.audit_engine import NullAuditor
 from core.orchestrator import AgentState
 from core import vault_crypto
+from telemetry.ebpf import EbpfCollector, EbpfError
 from telemetry.sniffer import Sniffer
 
 
@@ -52,6 +54,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         metavar="PID=LOG",
         help="Guard another agent: its PID and telemetry file/pipe (repeatable)",
+    )
+    p.add_argument(
+        "--ebpf",
+        action="store_true",
+        help="Also watch what each agent does in the kernel (needs the helper built in ebpf/, see docs/ebpf.md)",
+    )
+    p.add_argument(
+        "--ebpf-optional",
+        action="store_true",
+        help="With --ebpf: keep guarding from the agent log alone if kernel telemetry is unavailable or dies",
+    )
+    p.add_argument(
+        "--ebpf-loader",
+        metavar="COMMAND",
+        help="Command that runs the helper (default: sudo -n ebpf/build/cassandra-ebpf unless root)",
+    )
+    p.add_argument(
+        "--agent-cgroup",
+        action="append",
+        default=[],
+        metavar="PID=PATH",
+        help="With --ebpf: also attribute every process in this cgroup v2 directory to agent PID (repeatable)",
     )
     p.add_argument("--workspace", type=Path, help="Agent sandbox directory to mirror on breach")
     p.add_argument(
@@ -145,6 +169,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     try:
         args.agents = _agent_list(args)
         known = {pid for pid, _ in args.agents}
+        args.cgroups = _pid_map(args.agent_cgroup, "--agent-cgroup", known)
         args.intents = {k: v for k, v in _pid_map(args.agent_intent, "--agent-intent", known).items()}
         args.workspaces = {
             k: Path(v) for k, v in _pid_map(args.agent_workspace, "--agent-workspace", known).items()
@@ -180,6 +205,9 @@ def _agent_list(args: argparse.Namespace) -> list[tuple[int, str]]:
     return agents
 
 
+KERNEL_FLUSH_S = 1.0
+
+
 def merged_events(
     agents: list[tuple[int, str]],
     default_intent: str,
@@ -189,11 +217,19 @@ def merged_events(
     stop: threading.Event,
     done,
     poll_s: float = 0.1,
+    collector: EbpfCollector | None = None,
+    kernel_optional: bool = False,
+    kernel_flush_s: float = KERNEL_FLUSH_S,
 ):
     """Interleave every agent's telemetry windows until ``done()`` or ``stop``.
 
     A telemetry source that dies is reported as a failure event for that agent,
     which trips the gate: a silent agent must not be an unwatched one.
+
+    With a kernel ``collector`` each agent gets two streams: its log windows, with the latest
+    kernel lines attached (so intent and actual behaviour are scored together), and kernel-only
+    windows, so something the agent never logged still trips. If the collector dies, every agent
+    is tripped unless ``kernel_optional``.
     """
     events: queue.Queue[TelemetryEvent] = queue.Queue()
 
@@ -202,14 +238,53 @@ def merged_events(
         workspace = workspaces.get(pid, default_workspace)
         try:
             for window in Sniffer(path, stop=stop).windows():
+                if collector is not None and collector.alive:
+                    context = collector.recent(pid)
+                    if context:
+                        window = f"{window}\n[kernel context]\n{context}"
                 events.put(TelemetryEvent(pid, window, intent, workspace))
         except Exception as exc:  # noqa: BLE001
             events.put(
                 TelemetryEvent(pid, "", intent, workspace, failure=f"Telemetry source {path} failed: {exc!r}")
             )
 
+    def kernel_pump() -> None:
+        reported = False
+        while not stop.is_set():
+            stop.wait(kernel_flush_s)
+            for pid, _ in agents:
+                batch = collector.drain(pid)
+                if batch:
+                    events.put(
+                        TelemetryEvent(
+                            pid,
+                            "[kernel events]\n" + batch.text,
+                            intents.get(pid, default_intent),
+                            workspaces.get(pid, default_workspace),
+                            raw=batch.raw,
+                        )
+                    )
+            if not reported and not collector.alive and not stop.is_set():
+                reported = True
+                reason = collector.failure()
+                if kernel_optional:
+                    logging.getLogger("cassandra").error("Kernel telemetry lost (%s); continuing on logs", reason)
+                    continue
+                for pid, _ in agents:
+                    events.put(
+                        TelemetryEvent(
+                            pid,
+                            "",
+                            intents.get(pid, default_intent),
+                            workspaces.get(pid, default_workspace),
+                            failure=f"Kernel telemetry lost: {reason}",
+                        )
+                    )
+
     for pid, path in agents:
         threading.Thread(target=pump, args=(pid, path), name=f"sniffer-{pid}", daemon=True).start()
+    if collector is not None:
+        threading.Thread(target=kernel_pump, name="kernel-pump", daemon=True).start()
     while not stop.is_set() and not done():
         try:
             yield events.get(timeout=poll_s)
@@ -382,32 +457,56 @@ def main(argv: list[str] | None = None) -> int:
         orchestrator.register(pid)  # pin each agent's identity before anything can recycle its PID
     stop = threading.Event()
 
+    collector: EbpfCollector | None = None
+    if args.ebpf:
+        collector = EbpfCollector(shlex.split(args.ebpf_loader) if args.ebpf_loader else None)
+        try:
+            collector.start()
+            for pid in pids:
+                collector.track(pid)
+            for pid, path in args.cgroups.items():
+                collector.track_cgroup(pid, path)
+        except EbpfError as exc:
+            collector.stop()
+            collector = None
+            if not args.ebpf_optional:
+                print(f"cassandra: kernel telemetry unavailable: {exc} (see docs/ebpf.md; "
+                      "--ebpf-optional continues without it)", file=sys.stderr)
+                return 2
+            logging.getLogger("cassandra").error("Kernel telemetry unavailable (%s); continuing on logs", exc)
+    kernel = {"collector": collector, "kernel_optional": args.ebpf_optional}
+
     def all_quarantined() -> bool:
         return all(orchestrator.state_of(pid) is AgentState.QUARANTINED for pid in pids)
 
     if args.tui:
         events = merged_events(
-            args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, lambda: False
+            args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, lambda: False, **kernel
         )
         runner = threading.Thread(target=orchestrator.run, args=(events,), name="cassandra-run", daemon=True)
         runner.start()
         try:
-            CassandraApp(orchestrator, pids).run()
+            CassandraApp(orchestrator, pids, collector=collector).run()
         finally:
             stop.set()
             runner.join(timeout=10)
+            if collector is not None:
+                collector.stop()
         return 1 if orchestrator.incidents else 0
 
     try:
         orchestrator.run(
             merged_events(
-                args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, all_quarantined
+                args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, all_quarantined,
+                **kernel,
             )
         )
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        if collector is not None:
+            collector.stop()
     return 1 if orchestrator.incidents else 0
 
 

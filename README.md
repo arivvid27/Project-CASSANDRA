@@ -121,6 +121,15 @@ ollama serve                                                         # if it is 
 
 CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDRA_OLLAMA_URL`. Short on RAM? Run with `--no-audit` (every trip stays frozen and is sealed), or set `CASSANDRA_AUDIT_KEEP_ALIVE=0` so Ollama unloads the auditor right after each audit.
 
+### Kernel telemetry (eBPF, Linux)
+
+```bash
+make -C ebpf                 # needs clang, libbpf-dev, libelf-dev, zlib1g-dev
+uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser" --ebpf --tui
+```
+
+`--ebpf` makes the kernel report what the agent really does (processes started, files opened, hosts connected to, privilege changes) and scores it alongside the agent's own log, so an agent that never logs `cat ~/.ssh/id_rsa` still trips. The privileged part is a small C helper run through `sudo -n`; see [docs/ebpf.md](docs/ebpf.md) for the sudoers rule, the event reference, what it cannot see, and containers.
+
 ### Encrypted vault
 
 ```bash

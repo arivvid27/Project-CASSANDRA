@@ -83,6 +83,16 @@ Run `cassandra --init-vault` once. It asks for a passphrase (12+ characters) and
 - **Downgrade guard.** If `.vault.json` is deleted, a daemon started without `--require-encryption` falls back to plaintext (and logs a warning). Pass `--require-encryption` in production. A corrupt `.vault.json` is a hard error, never a fallback.
 - **Limits.** Python cannot scrub decrypted text from memory; locking zeroes the private-key buffer and drops every reference to decrypted content, but copies may linger until garbage collection. Incident ids, file sizes and timestamps stay visible. Lose the passphrase and the incidents are unrecoverable. An attacker who can replace `.vault.json` with their own public key could read future incidents; keep the vault directory 0700 and pin the key fingerprint printed by `--init-vault`.
 
+## Kernel telemetry (eBPF)
+
+`--ebpf` adds a root helper (`ebpf/cassandra-ebpf`) that reports what guarded processes do in the kernel (see [ebpf.md](ebpf.md)). Security notes:
+
+- **Privilege.** Only the C helper is root; Python stays unprivileged and talks to it over a pipe. A sudoers rule must name a root-owned binary with no arguments (`... cassandra-ebpf ""`); the helper finds its probe object beside itself, so the rule cannot load arbitrary BPF programs. A user-writable binary in a sudoers rule is a root shell for the agent you guard.
+- **Fail closed.** If the helper cannot start, CASSANDRA refuses to run; if it dies, every agent is frozen and sealed `inconclusive`. `--ebpf-optional` deliberately gives that up.
+- **Untrusted text.** Paths and arguments come from the agent. They are rendered with newlines and control characters neutralised, so an agent cannot forge a "benign" kernel line.
+- **Secrets.** Display and model-bound text is redacted by pattern; the vault keeps the raw events (encrypt the vault).
+- **Blind spots.** TCP payloads, TLS contents, io_uring and unlisted syscalls are not seen, and a determined root-level attacker in the same namespace can starve the probes (drops are counted and shown). Detection only: nothing is blocked in the kernel.
+
 ## Guarding several agents
 
 `cassandra --agent 1234=/logs/a.log --agent 5678=/logs/b.log` guards multiple agents in one process. System 1 scores and freezes each rogue agent immediately on the sniffer side; one judge worker then audits frozen agents in FIFO order, so a slow audit of one agent never delays freezing another. Strikes are tracked per agent. A telemetry source that fails mid-run trips the gate for its agent rather than leaving it unwatched. The run ends when every guarded agent is quarantined (or on Ctrl-C). `--intent` and `--workspace` apply to all agents. A flagged agent stays frozen while it waits in the audit queue; an agent that cannot be frozen, or whose scorer or auditor fails, is sealed as `inconclusive` immediately.
