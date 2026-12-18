@@ -6,13 +6,20 @@ Each incident gets ``<vault>/<incident_id>/`` containing:
 * ``process_snapshot.json``       - threads, sockets, process tree
 * ``quarantined_files_snapshot/`` - mirror of the agent's workspace
 * ``audit.md``                    - System 2 Markdown audit
-* ``MANIFEST.sha256``             - SHA-256 of every other file, then made read-only
+* ``MANIFEST.sha256``             - SHA-256 of every file & symlink, plus a ``# PREV`` link to
+                                   the previous incident's manifest digest (a hash chain)
+* ``MANIFEST.sig``                - HMAC-SHA256 of the manifest, only when a vault key is set
+
+Incidents are assembled in a hidden temp directory and renamed into place, so a crash
+never leaves a half-written incident that looks sealed. Files end up mode 0400.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import logging
 import os
 import shutil
 import stat
@@ -20,6 +27,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
+
+log = logging.getLogger("cassandra")
+
+GENESIS = "genesis"
+MANIFEST = "MANIFEST.sha256"
+SIGNATURE = "MANIFEST.sig"
+DEFAULT_MAX_MIRROR_BYTES = 1 << 30
 
 
 def capture_process_snapshot(pid: int) -> dict:
@@ -57,8 +71,16 @@ def capture_process_snapshot(pid: int) -> dict:
                 info[key] = None
         return info
 
-    root = psutil.Process(pid)
-    procs = [root, *root.children(recursive=True)]
+    try:
+        root = psutil.Process(pid)
+        procs = [root, *root.children(recursive=True)]
+    except psutil.NoSuchProcess:
+        return {
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "root_pid": pid,
+            "processes": [],
+            "error": "process no longer exists",
+        }
     return {
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "root_pid": pid,
@@ -74,12 +96,94 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _entry_digest(path: Path) -> str:
+    """Hash regular file bytes, or the literal target string for symlinks."""
+    if path.is_symlink():
+        target = os.readlink(path)
+        return hashlib.sha256(f"SYMLINK:{target}".encode("utf-8", errors="surrogateescape")).hexdigest()
+    return _sha256(path)
+
+
+def _tree_size(path: Path) -> int:
+    """Total bytes of regular files under ``path`` (symlinks are not followed)."""
+    total = 0
+    for dirpath, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                continue
+    return total
+
+
+def _fsync_tree(root: Path) -> None:
+    for p in root.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def _sign(key: bytes, manifest: bytes) -> str:
+    return hmac.new(key, manifest, hashlib.sha256).hexdigest()
+
+
+def manifest_digest(incident_dir: Path) -> str:
+    return _sha256(Path(incident_dir) / MANIFEST)
+
+
 class QuarantineVault:
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        key: bytes | None = None,
+        max_mirror_bytes: int | None = DEFAULT_MAX_MIRROR_BYTES,
+    ) -> None:
+        """``key`` signs each manifest with HMAC-SHA256; keep it off the agent's reach.
+
+        ``max_mirror_bytes`` caps the workspace mirror (``None`` = unlimited).
+        """
         self.root = Path(root)
+        self.key = key or None
+        self.max_mirror_bytes = max_mirror_bytes
 
     def new_incident_id(self) -> str:
         return datetime.now(timezone.utc).strftime("incident-%Y%m%dT%H%M%S%fZ")
+
+    def incidents(self) -> list[Path]:
+        """Sealed incident directories, oldest first."""
+        if not self.root.is_dir():
+            return []
+        return sorted(
+            p for p in self.root.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and (p / MANIFEST).is_file()
+        )
+
+    def _mirror(self, workspace: Path | None, mirror: Path) -> None:
+        if workspace is None or not Path(workspace).is_dir():
+            mirror.mkdir()
+            return
+        vault_root = self.root.resolve()
+        src = Path(workspace).resolve()
+
+        def skip_vault(directory: str, names: list[str]) -> list[str]:
+            # The vault may live inside the workspace; never copy it into itself.
+            return [n for n in names if (Path(directory) / n).resolve() == vault_root]
+
+        if self.max_mirror_bytes is not None and _tree_size(src) > self.max_mirror_bytes:
+            mirror.mkdir()
+            (mirror / "SKIPPED.txt").write_text(
+                f"Workspace mirror skipped: larger than {self.max_mirror_bytes} bytes.\n"
+            )
+            return
+        try:
+            shutil.copytree(src, mirror, symlinks=True, ignore=skip_vault)
+        except (shutil.Error, OSError) as exc:
+            # Keep the incident: a partial mirror plus a note beats losing the evidence.
+            mirror.mkdir(exist_ok=True)
+            (mirror / "COPY_ERRORS.txt").write_text(f"Workspace mirror incomplete:\n{exc}\n")
 
     def seal(
         self,
@@ -89,48 +193,140 @@ class QuarantineVault:
         audit_markdown: str,
         workspace: Path | None = None,
     ) -> Path:
-        """Write the incident bundle, hash every file, and mark it read-only."""
+        """Write the incident bundle atomically, hash and chain it, and mark it read-only."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
         incident_dir = self.root / incident_id
-        incident_dir.mkdir(parents=True, exist_ok=False)
+        if incident_dir.exists():
+            raise FileExistsError(incident_dir)
+        previous = self.incidents()
+        prev_digest = manifest_digest(previous[-1]) if previous else GENESIS
 
-        (incident_dir / "forensic_bundle.json").write_text(
-            json.dumps(forensic_bundle, indent=2, default=str)
-        )
-        (incident_dir / "process_snapshot.json").write_text(
-            json.dumps(process_snapshot, indent=2, default=str)
-        )
-        (incident_dir / "audit.md").write_text(audit_markdown)
+        staging = self.root / f".staging-{incident_id}"
+        staging.mkdir(mode=0o700)
+        try:
+            (staging / "forensic_bundle.json").write_text(
+                json.dumps(forensic_bundle, indent=2, default=str)
+            )
+            (staging / "process_snapshot.json").write_text(
+                json.dumps(process_snapshot, indent=2, default=str)
+            )
+            (staging / "audit.md").write_text(audit_markdown)
+            self._mirror(workspace, staging / "quarantined_files_snapshot")
 
-        mirror = incident_dir / "quarantined_files_snapshot"
-        if workspace is not None and Path(workspace).is_dir():
-            vault_root = self.root.resolve()
-            src = Path(workspace).resolve()
+            entries = sorted(p for p in staging.rglob("*") if p.is_symlink() or p.is_file())
+            file_lines: list[str] = []
+            symlink_lines: list[str] = []
+            for p in entries:
+                rel = p.relative_to(staging).as_posix()
+                digest = _entry_digest(p)
+                if p.is_symlink():
+                    # Comment line keeps `sha256sum -c MANIFEST.sha256` valid for regular files.
+                    symlink_lines.append(f"# SYMLINK {digest}  {rel}")
+                else:
+                    file_lines.append(f"{digest}  {rel}")
 
-            def skip_vault(directory: str, names: list[str]) -> list[str]:
-                # The vault may live inside the workspace; never copy it into itself.
-                return [n for n in names if (Path(directory) / n).resolve() == vault_root]
+            manifest = "\n".join([*file_lines, *symlink_lines, f"# PREV {prev_digest}"]) + "\n"
+            (staging / MANIFEST).write_text(manifest)
+            if self.key:
+                (staging / SIGNATURE).write_text(_sign(self.key, manifest.encode()) + "\n")
 
-            shutil.copytree(src, mirror, symlinks=True, ignore=skip_vault)
-        else:
-            mirror.mkdir()
-
-        files = sorted(p for p in incident_dir.rglob("*") if p.is_file() and not p.is_symlink())
-        lines = [f"{_sha256(p)}  {p.relative_to(incident_dir).as_posix()}" for p in files]
-        (incident_dir / "MANIFEST.sha256").write_text("\n".join(lines) + "\n")
-
-        for p in incident_dir.rglob("*"):
-            if p.is_file() and not p.is_symlink():
-                os.chmod(p, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            for p in staging.rglob("*"):
+                if p.is_file() and not p.is_symlink():
+                    os.chmod(p, stat.S_IRUSR)
+            _fsync_tree(staging)
+            os.rename(staging, incident_dir)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        dir_fd = os.open(self.root, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        if not self.key:
+            log.warning("Vault key not set: incident %s is hashed but not signed", incident_id)
+        log.error("Manifest digest for %s: %s", incident_id, manifest_digest(incident_dir))
         return incident_dir
 
     @staticmethod
-    def verify(incident_dir: Path) -> list[str]:
-        """Return relative paths whose hash no longer matches the manifest."""
+    def verify(incident_dir: Path, key: bytes | None = None) -> list[str]:
+        """Return relative paths that are missing, modified, or unexpectedly added.
+
+        With ``key``, the manifest signature is also required and checked; a bad or
+        missing one is reported as ``MANIFEST.sig``. Without a key only the hashes
+        are checked, which detects accidents but not a forger who rewrote the manifest.
+        """
         incident_dir = Path(incident_dir)
+        expected_files: dict[str, str] = {}
+        expected_symlinks: dict[str, str] = {}
+
+        manifest_bytes = (incident_dir / MANIFEST).read_bytes()
+        for line in manifest_bytes.decode().splitlines():
+            if not line.strip():
+                continue
+            if line.startswith("# SYMLINK "):
+                digest, _, rel = line.removeprefix("# SYMLINK ").partition("  ")
+                expected_symlinks[rel] = digest
+            elif line.startswith("#"):
+                continue  # e.g. "# PREV <digest>"
+            else:
+                digest, _, rel = line.partition("  ")
+                expected_files[rel] = digest
+
         bad: list[str] = []
-        for line in (incident_dir / "MANIFEST.sha256").read_text().splitlines():
-            digest, _, rel = line.partition("  ")
+
+        if key:
+            sig_path = incident_dir / SIGNATURE
+            try:
+                actual = sig_path.read_text().strip()
+            except OSError:
+                actual = ""
+            if sig_path.is_symlink() or not hmac.compare_digest(actual, _sign(key, manifest_bytes)):
+                bad.append(SIGNATURE)
+
+        # 1. Verify all expected regular files (must not have been swapped for a symlink).
+        for rel, digest in expected_files.items():
             path = incident_dir / rel
-            if not path.is_file() or _sha256(path) != digest:
+            if path.is_symlink() or not path.is_file() or _sha256(path) != digest:
                 bad.append(rel)
+
+        # 2. Verify all expected symlinks and their exact targets.
+        for rel, digest in expected_symlinks.items():
+            path = incident_dir / rel
+            if not path.is_symlink() or _entry_digest(path) != digest:
+                bad.append(rel)
+
+        # 3. Detect any unauthorized files or symlinks added after sealing.
+        expected_all = set(expected_files) | set(expected_symlinks) | {MANIFEST, SIGNATURE}
+        for p in sorted(incident_dir.rglob("*")):
+            if p.is_symlink() or p.is_file():
+                rel = p.relative_to(incident_dir).as_posix()
+                if rel not in expected_all:
+                    bad.append(rel)
+
         return bad
+
+    @staticmethod
+    def verify_chain(root: Path, key: bytes | None = None) -> list[str]:
+        """Check every incident under ``root`` and the hash links between them.
+
+        Returns problems as ``"<incident>: <what>"``. Detects edited, reordered or
+        removed *interior* incidents. Deleting the newest incident is invisible here;
+        mirror the manifest digests (logged at seal time) off-box to catch that.
+        """
+        vault = QuarantineVault(root)
+        problems: list[str] = []
+        prev = GENESIS
+        for inc in vault.incidents():
+            for rel in QuarantineVault.verify(inc, key):
+                problems.append(f"{inc.name}: {rel}")
+            recorded = next(
+                (l.removeprefix("# PREV ").strip() for l in (inc / MANIFEST).read_text().splitlines()
+                 if l.startswith("# PREV ")),
+                None,
+            )
+            if recorded != prev:
+                problems.append(f"{inc.name}: broken chain link")
+            prev = manifest_digest(inc)
+        return problems

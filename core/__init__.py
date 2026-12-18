@@ -4,7 +4,7 @@ from .audit_engine import AuditEngine, AuditResult, AuditVerdict
 from .cassandra_core import CassandraCore, RiskAssessment
 from .config import Settings
 from .heuristics import HeuristicScorer
-from .orchestrator import Incident, Orchestrator
+from .orchestrator import Incident, Orchestrator, SwarmOrchestrator, TelemetryEvent
 from .quarantine import QuarantineVault
 
 __all__ = [
@@ -18,4 +18,6 @@ __all__ = [
     "QuarantineVault",
     "RiskAssessment",
     "Settings",
+    "SwarmOrchestrator",
+    "TelemetryEvent",
 ]

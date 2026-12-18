@@ -1,0 +1,26 @@
+[project]
+name = "project-cassandra"
+version = "0.1.0"
+description = "Embedded threat-hunting and forensic containment agent for rogue AI workflows"
+readme = "README.md"
+authors = [{ name = "Wolf", email = "arivvid27@gmail.com" }]
+requires-python = ">=3.12"
+dependencies = ["psutil"]
+
+[project.optional-dependencies]
+tui = ["textual"]
+laya = ["laya"]  # System 1 only; install CPU torch first (see README)
+
+[project.scripts]
+cassandra = "main:main"
+
+[dependency-groups]
+dev = ["pytest", "textual"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["core", "telemetry", "ui"]
+py-modules = ["main"]

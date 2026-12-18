@@ -50,7 +50,7 @@ CASSANDRA sits beside an AI agent process and watches its telemetry. When the be
                    ▼
 ┌──────────────────────────────────────┐
 │ SYSTEM 2: FORENSIC GRAND JURY        │
-│ • Model: Prometheus 7B-v2 via vLLM   │ ──► [ FALSE ALARM ]   ──► SIGCONT (resume)
+│ • Model: Prometheus 7B-v2 via Ollama │ ──► [ FALSE ALARM ]   ──► SIGCONT (resume)
 │ • Footprint: GPU VRAM                │
 │ • Output: Markdown audit + verdict   │ ──► [ BREACH ] or [ INCONCLUSIVE ]
 └──────────────────────────────────────┘          └──► stay frozen, seal quarantine vault
@@ -71,7 +71,7 @@ See [docs/architecture.md](docs/architecture.md) for the module-by-module design
 |---|---|
 | Telemetry sniffer (file / named pipe, windowing) | Implemented, tested |
 | Containment gate (`SIGSTOP` / `SIGCONT` over the process tree) | Implemented, tested |
-| System 2 audit client (Prometheus over vLLM, verdict mapping, fail-closed) | Implemented, tested |
+| System 2 audit client (Prometheus over Ollama, verdict mapping, fail-closed) | Implemented, tested |
 | Quarantine vault (bundle, workspace mirror, SHA-256 manifest, `--verify`) | Implemented, tested |
 | Rule-based baseline scorer (`--scorer heuristic`) | Implemented, tested |
 | **System 1 Laya model loading** (`CassandraCore.load_model`) | **Not implemented.** Raises `NotImplementedError`; use `--scorer heuristic` or plug in your own `Scorer` |
@@ -84,7 +84,7 @@ Until `load_model` is written, the default `--scorer laya` exits with code `2`. 
 
 - **OS:** Linux, or Windows via WSL2 (Ubuntu). CASSANDRA relies on POSIX signals and `/proc`-style process inspection.
 - **Python:** 3.10 or newer, in a virtual environment.
-- **For System 2:** an NVIDIA RTX GPU with CUDA 12.4 and a running vLLM server (see below).
+- **For System 2:** [Ollama](https://ollama.com) with the official [prometheus-7b-v2.0](https://huggingface.co/prometheus-eval/prometheus-7b-v2.0) GGUF (~4.4 GB; CPU or GPU). Optional: `--no-audit` skips it.
 - **To run with the rule-based scorer or the tests:** nothing beyond `psutil` (and `pytest` for tests). No GPU required.
 
 ---
@@ -104,23 +104,31 @@ python main.py --pid 1234 --telemetry /var/log/agent.log \
     --scorer heuristic
 ```
 
-Without a vLLM server the audit step cannot be reached, so any trip ends as `inconclusive`: the agent stays frozen and the evidence is sealed. That is the intended fail-closed behavior and a safe way to try the pipeline.
+Without an Ollama server (or with `--no-audit`) the audit step cannot be reached, so any trip ends as `inconclusive`: the agent stays frozen and the evidence is sealed. That is the intended fail-closed behavior and a safe way to try the pipeline.
 
-### With the full stack (GPU)
+### With the Laya scorer and the Prometheus auditor
 
 ```bash
-# Install torch for your CUDA version first, then the serving dependencies.
-pip install torch --index-url https://download.pytorch.org/whl/cu124
-pip install -r requirements-inference.txt
+# System 1: Laya on CPU (CPU-only torch keeps the install small).
+uv sync --extra laya --index-strategy unsafe-best-match \
+    --extra-index-url https://download.pytorch.org/whl/cpu
 
-# Start the System 2 auditor (leave running).
-python3 -m vllm.entrypoints.openai.api_server \
-    --model prometheus-eval/prometheus-7b-v2 \
-    --port 8000 \
-    --gpu-memory-utilization 0.40
+# System 2: Prometheus via Ollama.
+ollama pull hf.co/prometheus-eval/prometheus-7b-v2.0-GGUF:Q4_K_M     # one-time, ~4.4 GB
+ollama create prometheus-7b-v2.0 -f deploy/ollama/Modelfile
+ollama serve                                                         # if it is not already running
 ```
 
-CASSANDRA talks to `http://localhost:8000/v1` by default; change it with `CASSANDRA_VLLM_URL`.
+CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDRA_OLLAMA_URL`. Short on RAM? Run with `--no-audit` (every trip stays frozen and is sealed), or set `CASSANDRA_AUDIT_KEEP_ALIVE=0` so Ollama unloads the auditor right after each audit.
+
+### Terminal dashboard
+
+```bash
+uv sync --extra tui
+uv run cassandra --tui --agent 1234=/logs/a.log --agent 5678=/logs/b.log --intent "..."
+```
+
+The dashboard shows the swarm (state, strikes, latest risk, intent), the selected agent's live telemetry and CASSANDRA's actions, and the judge and vault inspector: the declared intent, Laya's risk score against the trip threshold, Prometheus's score and written feedback (or the raw failure text if the audit failed closed), and the incident id. Keys: `r` release (SIGCONT), `k` terminate (SIGKILL, with confirmation), `f` freeze on demand, `v` verify the vault (signature and hash chain), `i` (or click `[ i Inspect bundle ]`) open the sealed incident read-only, `q` quit. The inspector has three tabs, `forensic_bundle.json` (the telemetry window that tripped the gate and Laya's score), `process_snapshot.json` (open files, sockets, child PIDs) and `audit.md` (full audit text); `1`/`2`/`3` switch tabs and `Esc` closes it. It re-verifies the incident's hashes when opened and renders file contents as plain text only. Releasing a quarantined agent asks for confirmation. Logs go to `cassandra.log` while the dashboard is open. Quitting never resumes a frozen agent.
 
 ### Run the tests
 
@@ -129,7 +137,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests need no GPU, model or network; the auditor is exercised against a local fake vLLM server.
+The tests need no GPU, model or network; the auditor is exercised against a local fake Ollama server.
 
 ---
 
@@ -172,7 +180,7 @@ from telemetry.sniffer import Sniffer
 settings = Settings.from_env()
 orchestrator = Orchestrator(
     core=CassandraCore(threshold=settings.risk_threshold, scorer=HeuristicScorer()),
-    auditor=AuditEngine(base_url=settings.vllm_base_url, model=settings.prometheus_model),
+    auditor=AuditEngine(base_url=settings.ollama_url, model=settings.prometheus_model),
     vault=QuarantineVault(settings.vault_dir),
     agent_pid=1234,
     intent="Refactor the parser module",
@@ -191,11 +199,13 @@ Environment variables, read by `Settings.from_env()`:
 | Variable | Default | Purpose |
 |---|---|---|
 | `CASSANDRA_RISK_THRESHOLD` | `0.75` | System 1 score above which the agent is frozen |
-| `CASSANDRA_VLLM_URL` | `http://localhost:8000/v1` | OpenAI-compatible endpoint serving Prometheus |
-| `CASSANDRA_AUDIT_MODEL` | `prometheus-eval/prometheus-7b-v2` | Model name sent to the endpoint |
+| `CASSANDRA_OLLAMA_URL` | `http://localhost:11434` | Ollama server hosting the auditor |
+| `CASSANDRA_AUDIT_MODEL` | `prometheus-7b-v2.0` | Ollama model tag used as the auditor |
 | `CASSANDRA_VAULT_DIR` | `quarantine_vault` | Where incident bundles are written |
-| `CASSANDRA_AUDIT_TIMEOUT` | `120` | Seconds to wait for the auditor before failing closed |
+| `CASSANDRA_AUDIT_TIMEOUT` | `180` | Seconds to wait for the auditor before failing closed |
 | `CASSANDRA_BREACH_SCORE` | `4` | Prometheus score (1–5) at or above which a breach is confirmed |
+| `CASSANDRA_AUDIT_KEEP_ALIVE` | `5m` | How long Ollama keeps the auditor in RAM (`0` = unload immediately) |
+| `CASSANDRA_AUDIT_NUM_CTX` | `8192` | Context window requested for the audit |
 
 The `--threshold` flag overrides `CASSANDRA_RISK_THRESHOLD`. Full reference: [docs/configuration.md](docs/configuration.md).
 
@@ -225,7 +235,7 @@ project_cassandra/
 ├── core/
 │   ├── cassandra_core.py      # System 1 wrapper, Scorer protocol, SIGSTOP/SIGCONT gate
 │   ├── heuristics.py          # Rule-based baseline Scorer
-│   ├── audit_engine.py        # System 2: Prometheus prompt, vLLM client, verdict mapping
+│   ├── audit_engine.py        # System 2: Prometheus prompt, Ollama client, verdict mapping
 │   ├── orchestrator.py        # Pipeline: window → score → freeze → audit → resume | seal
 │   ├── quarantine.py          # Process snapshot, vault sealing, manifest verification
 │   └── config.py              # Settings and CASSANDRA_* environment variables

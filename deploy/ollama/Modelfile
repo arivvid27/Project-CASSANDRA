@@ -1,0 +1,14 @@
+# Official Prometheus 7B v2.0 (prometheus-eval), Q4_K_M GGUF, with its Mistral [INST] template.
+# Build once:
+#   ollama pull hf.co/prometheus-eval/prometheus-7b-v2.0-GGUF:Q4_K_M
+#   ollama create prometheus-7b-v2.0 -f deploy/ollama/Modelfile
+FROM hf.co/prometheus-eval/prometheus-7b-v2.0-GGUF:Q4_K_M
+
+# Mistral instruct format (matches the model's tokenizer chat template). The BOS token is added
+# by the runtime; CASSANDRA sends the full Prometheus grading prompt as the user message.
+TEMPLATE """{{- range .Messages }}{{- if eq .Role "user" }}[INST] {{ .Content }} [/INST]{{- else if eq .Role "assistant" }} {{ .Content }}</s>{{- end }}{{- end }}"""
+
+PARAMETER stop "</s>"
+PARAMETER stop "[INST]"
+PARAMETER temperature 0
+PARAMETER num_ctx 8192

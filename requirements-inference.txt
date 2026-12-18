@@ -1,7 +1,5 @@
-# Model-serving dependencies, copied from the README install step. Not needed to run the tests.
-# Install torch separately first, using the CUDA 12.4 wheel index:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+# System 1 (Laya) dependency. Not needed to run the tests.
+# Install torch separately first; the CPU wheel index is enough:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
 -r requirements.txt
-vllm
-transformers
 laya

@@ -8,13 +8,13 @@ source venv/bin/activate
 pip install -r requirements-dev.txt     # psutil + pytest
 ```
 
-`requirements-inference.txt` (vLLM, transformers, Laya) is only needed to serve or run the models. It is not required for development or tests. Install `torch` first, with the wheel index that matches your CUDA version.
+`requirements-inference.txt` (Laya) is only needed to run the System 1 model; System 2 runs in Ollama, outside Python. It is not required for development or tests. Install `torch` first (the CPU wheel index is enough).
 
 | File | Contents |
 |---|---|
 | `requirements.txt` | Runtime: `psutil` |
 | `requirements-dev.txt` | Runtime + `pytest` |
-| `requirements-inference.txt` | Runtime + `vllm`, `transformers`, `laya` |
+| `requirements-inference.txt` | Runtime + `laya` |
 
 ## Running the tests
 
@@ -28,7 +28,7 @@ Everything runs offline and without a GPU:
 | File | Covers |
 |---|---|
 | `tests/test_sniffer.py` | Windowing at size, idle flush, empty input |
-| `tests/test_audit_engine.py` | Score → verdict mapping, prompt contents, a full round trip against a **fake vLLM HTTP server**, unreachable server fails closed |
+| `tests/test_audit_engine.py` | Score → verdict mapping, prompt contents, a full round trip against a **fake Ollama HTTP server**, unreachable server fails closed |
 | `tests/test_orchestrator.py` | Threshold semantics, refusal to freeze itself, and real `SIGSTOP`/`SIGCONT` on a subprocess for each verdict |
 | `tests/test_quarantine.py` | Snapshot, sealing, mirroring, tamper detection, vault-inside-workspace, duplicate IDs |
 | `tests/test_heuristics.py` | Each rule trips alone, benign commands do not, weak signals accumulate |

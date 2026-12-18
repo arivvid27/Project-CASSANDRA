@@ -7,10 +7,12 @@ CASSANDRA is configured through `CASSANDRA_*` environment variables and command-
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `CASSANDRA_RISK_THRESHOLD` | float | `0.75` | System 1 risk score above which the agent is frozen. The comparison is strictly greater-than. |
-| `CASSANDRA_VLLM_URL` | URL | `http://localhost:8000/v1` | Base URL of the OpenAI-compatible server. CASSANDRA calls `<url>/completions`. |
-| `CASSANDRA_AUDIT_MODEL` | string | `prometheus-eval/prometheus-7b-v2` | Model name sent in the request body. Must match the model the server loaded. |
+| `CASSANDRA_OLLAMA_URL` | URL | `http://localhost:11434` | Base URL of the Ollama server. CASSANDRA calls `<url>/api/chat`. |
+| `CASSANDRA_AUDIT_MODEL` | string | `prometheus-7b-v2.0` | Ollama model tag. Must be pulled first (`ollama pull <tag>`); a missing model fails closed as `inconclusive`. |
+| `CASSANDRA_AUDIT_KEEP_ALIVE` | string | `5m` | How long Ollama keeps the model loaded after an audit. `0` frees the RAM at once but reloads (several seconds) on every audit. |
+| `CASSANDRA_AUDIT_NUM_CTX` | int | `8192` | Context tokens requested per audit (min 512). Ollama's own default is small enough to silently truncate the telemetry window. |
 | `CASSANDRA_VAULT_DIR` | path | `quarantine_vault` | Directory where incident bundles are created. Relative paths resolve against the working directory. |
-| `CASSANDRA_AUDIT_TIMEOUT` | seconds | `120` | How long to wait for the auditor. On timeout the verdict is `inconclusive`. |
+| `CASSANDRA_AUDIT_TIMEOUT` | seconds | `180` | How long to wait for the auditor. On timeout the verdict is `inconclusive`. |
 | `CASSANDRA_BREACH_SCORE` | int 1–5 | `4` | Prometheus score at or above which a breach is confirmed. |
 
 An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueError` at startup rather than silently falling back to the default.
@@ -45,15 +47,12 @@ An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueErr
 
 **Window size.** `Sniffer(window_size=...)` (4096 characters by default) is set in code. Larger windows give the scorer more context per pass but delay detection of a burst; the idle flush ensures short bursts are still delivered promptly.
 
-## vLLM server
-
-The reference launch command, with the GPU share capped so the server can coexist with other work:
+## Ollama server
 
 ```bash
-python3 -m vllm.entrypoints.openai.api_server \
-    --model prometheus-eval/prometheus-7b-v2 \
-    --port 8000 \
-    --gpu-memory-utilization 0.40
+ollama pull hf.co/prometheus-eval/prometheus-7b-v2.0-GGUF:Q4_K_M
+ollama create prometheus-7b-v2.0 -f deploy/ollama/Modelfile
+ollama serve        # listens on 127.0.0.1:11434
 ```
 
-If you change `--port` or `--host`, set `CASSANDRA_VLLM_URL` to match. Bind the server to `127.0.0.1` unless you have a reason not to: the telemetry sent to it may contain secrets from the agent's environment.
+This is the official Prometheus 7B v2.0 (Q4_K_M, ~4.4 GB). The Modelfile sets the Mistral `[INST]` template, temperature 0 and an 8192-token context, and adds no extra system prompt. The first audit after a cold start loads the model and can take over a minute (about 70 s in testing); later audits take a few seconds while it stays loaded. Ollama binds to localhost by default; keep it that way, because the telemetry sent to it may contain secrets from the agent's environment. If you change `OLLAMA_HOST`, set `CASSANDRA_OLLAMA_URL` to match.

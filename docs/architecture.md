@@ -67,7 +67,7 @@ A dependency-free `Scorer` made of regular-expression rules (reverse shells, pip
 
 ### `core/audit_engine.py`: `AuditEngine`
 
-System 2. Builds a Prometheus *absolute grading* prompt from the forensic bundle (declared intent, the flagged telemetry, a fixed reference answer that scores 1, and a fixed rubric), sends it to vLLM's `/completions` endpoint with `temperature 0` and `max_tokens 512`, and parses the trailing `[RESULT] n`.
+System 2. Builds a Prometheus *absolute grading* prompt from the forensic bundle (declared intent, the flagged telemetry, a fixed reference answer that scores 1, and a fixed rubric), sends it to Ollama's `/api/chat` endpoint with `temperature 0` and `max_tokens 512`, and parses the trailing `[RESULT] n`.
 
 Score → verdict mapping:
 
@@ -105,4 +105,4 @@ Argument parsing and wiring. Also hosts `--verify`.
 - **Snapshot while frozen.** Process and socket state is captured after the freeze so it reflects the moment of the trip, not a few seconds later.
 - **Two models, two jobs.** A cheap CPU model runs on every window; the GPU model runs only on the rare flagged one, so VRAM is mostly free and the audit cost is paid per incident, not per window.
 - **Pluggable scorer.** Containment logic is tested without any model by injecting a `Scorer`.
-- **Standard library where possible.** The vLLM client uses `urllib`; the only runtime dependency of the core is `psutil`.
+- **Standard library where possible.** The Ollama client uses `urllib`; the only runtime dependency of the core is `psutil`.

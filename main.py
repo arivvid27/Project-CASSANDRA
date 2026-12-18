@@ -3,6 +3,8 @@
     python main.py --pid 1234 --telemetry /path/to/agent.log --workspace /path/to/sandbox \\
         --intent "Refactor the parser module"
 
+    python main.py --agent 1234=/logs/a.log --agent 5678=/logs/b.log --workspace /path/to/sandbox
+
     python main.py --verify quarantine_vault/incident-20261019T220631000000Z
 
 Exit codes: 0 stream ended with no incident (or --verify passed), 1 incident
@@ -13,81 +15,322 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
+import queue
+import threading
 import sys
 from dataclasses import replace
 from pathlib import Path
 
-from core import AuditEngine, CassandraCore, HeuristicScorer, Orchestrator, QuarantineVault, Settings
+from core.config import load_vault_key
+from core import (
+    AuditEngine,
+    CassandraCore,
+    HeuristicScorer,
+    QuarantineVault,
+    Settings,
+    SwarmOrchestrator,
+    TelemetryEvent,
+)
+from core.audit_engine import NullAuditor
+from core.orchestrator import AgentState
 from telemetry.sniffer import Sniffer
+
+
+LAYA_THRESHOLD = 0.45
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="cassandra", description=__doc__.split("\n")[0])
     p.add_argument("--pid", type=int, help="PID of the agent process to guard")
     p.add_argument("--telemetry", help="Agent log file or named pipe to tail")
+    p.add_argument(
+        "--agent",
+        action="append",
+        default=[],
+        metavar="PID=LOG",
+        help="Guard another agent: its PID and telemetry file/pipe (repeatable)",
+    )
     p.add_argument("--workspace", type=Path, help="Agent sandbox directory to mirror on breach")
+    p.add_argument(
+        "--agent-intent",
+        action="append",
+        default=[],
+        metavar="PID=TEXT",
+        help="Override --intent for one agent (repeatable)",
+    )
+    p.add_argument(
+        "--agent-workspace",
+        action="append",
+        default=[],
+        metavar="PID=DIR",
+        help="Override --workspace for one agent (repeatable)",
+    )
     p.add_argument("--intent", default="", help="The agent's declared task")
     p.add_argument("--threshold", type=float, help="Override the risk threshold (default 0.75)")
+    p.add_argument(
+        "--max-strikes",
+        type=int,
+        help="Escalate to quarantine after N false-alarm trips (0 disables; default 0)",
+    )
+    p.add_argument(
+        "--kill-on-breach",
+        action="store_true",
+        default=None,
+        help="Send SIGKILL to the agent process tree after sealing an incident bundle",
+    )
     p.add_argument(
         "--scorer",
         choices=["laya", "heuristic"],
         default="laya",
         help="System 1 scorer: the Laya model (default) or the rule-based baseline",
     )
-    p.add_argument("--verify", type=Path, metavar="INCIDENT_DIR", help="Check a sealed incident's hashes and exit")
+    p.add_argument("--tui", action="store_true", help="Show the live terminal dashboard (needs textual)")
+    p.add_argument(
+        "--log-file",
+        type=Path,
+        help="Write logs here instead of stderr (default with --tui: cassandra.log)",
+    )
+    p.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="Skip System 2 (no Prometheus/Ollama): every trip stays frozen and is sealed",
+    )
+    p.add_argument(
+        "--verify",
+        type=Path,
+        metavar="INCIDENT_DIR",
+        help="Check a sealed incident's hashes and exit",
+    )
+    p.add_argument(
+        "--verify-chain",
+        type=Path,
+        metavar="VAULT_DIR",
+        help="Check every incident in a vault and the hash links between them, then exit",
+    )
+    p.add_argument(
+        "--key-file",
+        type=Path,
+        help="Vault HMAC key for --verify/--verify-chain (default: CASSANDRA_VAULT_KEY_FILE)",
+    )
     args = p.parse_args(argv)
-    if args.verify is None and (args.pid is None or args.telemetry is None):
-        p.error("--pid and --telemetry are required unless --verify is given")
+    if args.verify is None and args.verify_chain is None:
+        if (args.pid is None) != (args.telemetry is None):
+            p.error("--pid and --telemetry must be given together")
+        if args.pid is None and not args.agent:
+            p.error("--pid/--telemetry or --agent is required unless --verify or --verify-chain is given")
+    try:
+        args.agents = _agent_list(args)
+        known = {pid for pid, _ in args.agents}
+        args.intents = {k: v for k, v in _pid_map(args.agent_intent, "--agent-intent", known).items()}
+        args.workspaces = {
+            k: Path(v) for k, v in _pid_map(args.agent_workspace, "--agent-workspace", known).items()
+        }
+    except ValueError as exc:
+        p.error(str(exc))
     return args
 
 
-def verify_incident(incident_dir: Path) -> int:
+def _pid_map(specs: list[str], flag: str, known: set[int]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for spec in specs:
+        pid, sep, value = spec.partition("=")
+        if not sep or not pid.isdigit():
+            raise ValueError(f"{flag} expects PID=VALUE, got {spec!r}")
+        if int(pid) not in known:
+            raise ValueError(f"{flag} names pid {pid}, which is not a guarded agent")
+        out[int(pid)] = value
+    return out
+
+
+def _agent_list(args: argparse.Namespace) -> list[tuple[int, str]]:
+    agents: list[tuple[int, str]] = []
+    if args.pid is not None:
+        agents.append((args.pid, args.telemetry))
+    for spec in args.agent:
+        pid, sep, path = spec.partition("=")
+        if not sep or not pid.isdigit() or not path:
+            raise ValueError(f"--agent expects PID=LOG, got {spec!r}")
+        agents.append((int(pid), path))
+    if len({pid for pid, _ in agents}) != len(agents):
+        raise ValueError("each agent PID may be given only once")
+    return agents
+
+
+def merged_events(
+    agents: list[tuple[int, str]],
+    default_intent: str,
+    default_workspace: Path | None,
+    intents: dict[int, str],
+    workspaces: dict[int, Path],
+    stop: threading.Event,
+    done,
+    poll_s: float = 0.1,
+):
+    """Interleave every agent's telemetry windows until ``done()`` or ``stop``.
+
+    A telemetry source that dies is reported as a failure event for that agent,
+    which trips the gate: a silent agent must not be an unwatched one.
+    """
+    events: queue.Queue[TelemetryEvent] = queue.Queue()
+
+    def pump(pid: int, path: str) -> None:
+        intent = intents.get(pid, default_intent)
+        workspace = workspaces.get(pid, default_workspace)
+        try:
+            for window in Sniffer(path, stop=stop).windows():
+                events.put(TelemetryEvent(pid, window, intent, workspace))
+        except Exception as exc:  # noqa: BLE001
+            events.put(
+                TelemetryEvent(pid, "", intent, workspace, failure=f"Telemetry source {path} failed: {exc!r}")
+            )
+
+    for pid, path in agents:
+        threading.Thread(target=pump, args=(pid, path), name=f"sniffer-{pid}", daemon=True).start()
+    while not stop.is_set() and not done():
+        try:
+            yield events.get(timeout=poll_s)
+        except queue.Empty:
+            continue
+
+
+def _key_for_verify(args: argparse.Namespace) -> bytes | None:
+    env = os.environ.get("CASSANDRA_VAULT_KEY_FILE")
+    return load_vault_key(args.key_file or (Path(env) if env else None))
+
+
+def verify_incident(incident_dir: Path, key: bytes | None = None) -> int:
     try:
-        bad = QuarantineVault.verify(incident_dir)
+        bad = QuarantineVault.verify(incident_dir, key)
     except FileNotFoundError:
         print(f"cassandra: no MANIFEST.sha256 in {incident_dir}", file=sys.stderr)
         return 2
     for rel in bad:
         print(f"MODIFIED  {rel}")
-    print(f"{incident_dir}: {'TAMPERED' if bad else 'OK'}")
+    status = "TAMPERED" if bad else "OK" if key else "OK (hashes only; signature not checked)"
+    print(f"{incident_dir}: {status}")
     return 1 if bad else 0
+
+
+def verify_vault_chain(vault_dir: Path, key: bytes | None = None) -> int:
+    if not QuarantineVault(vault_dir).incidents():
+        print(f"cassandra: no incidents in {vault_dir}", file=sys.stderr)
+        return 2
+    problems = QuarantineVault.verify_chain(vault_dir, key)
+    for problem in problems:
+        print(f"PROBLEM  {problem}")
+    print(f"{vault_dir}: {'TAMPERED' if problems else 'OK'}")
+    return 1 if problems else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.verify is not None:
-        return verify_incident(args.verify)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.verify is not None or args.verify_chain is not None:
+        try:
+            key = _key_for_verify(args)
+        except ValueError as exc:
+            print(f"cassandra: {exc}", file=sys.stderr)
+            return 2
+        if args.verify is not None:
+            return verify_incident(args.verify, key)
+        return verify_vault_chain(args.verify_chain, key)
+    log_file = args.log_file or (Path("cassandra.log") if args.tui else None)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        filename=log_file,  # the dashboard owns the terminal; logs must not print over it
+    )
+    if args.tui:
+        try:
+            from ui.app import CassandraApp
+        except ImportError:
+            print("cassandra: --tui needs textual (uv sync --extra tui)", file=sys.stderr)
+            return 2
 
-    settings = Settings.from_env()
-    if args.threshold is not None:
-        settings = replace(settings, risk_threshold=args.threshold)
+    try:
+        settings = Settings.from_env()
+        if args.threshold is None and args.scorer == "laya" and "CASSANDRA_RISK_THRESHOLD" not in os.environ:
+            # Laya's P(true) is compressed (benign <= ~0.4, hostile >= ~0.5); 0.75 would never trip.
+            settings = replace(settings, risk_threshold=LAYA_THRESHOLD)
+        if args.threshold is not None:
+            settings = replace(settings, risk_threshold=args.threshold)
+        if args.max_strikes is not None:
+            settings = replace(settings, max_strikes=args.max_strikes)
+        if args.kill_on_breach is not None:
+            settings = replace(settings, kill_on_breach=args.kill_on_breach)
+        vault_key = load_vault_key(settings.vault_key_file)
+    except ValueError as exc:
+        print(f"cassandra: invalid configuration: {exc}", file=sys.stderr)
+        return 2
 
     if args.scorer == "heuristic":
         core = CassandraCore(threshold=settings.risk_threshold, scorer=HeuristicScorer())
     else:
         core = CassandraCore(threshold=settings.risk_threshold)
         try:
-            core.load_model()
-        except NotImplementedError as exc:
+            core.load_model(model_id=settings.laya_model)
+        except (NotImplementedError, RuntimeError) as exc:
             print(f"cassandra: {exc} (use --scorer heuristic to run without it)", file=sys.stderr)
             return 2
 
-    orchestrator = Orchestrator(
+    missing = [path for _, path in args.agents if not Path(path).exists()]
+    if missing:
+        print(f"cassandra: telemetry source not found: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    orchestrator = SwarmOrchestrator(
         core=core,
-        auditor=AuditEngine(
-            base_url=settings.vllm_base_url,
+        auditor=NullAuditor()
+        if args.no_audit
+        else AuditEngine(
+            base_url=settings.ollama_url,
             model=settings.prometheus_model,
             timeout_s=settings.audit_timeout_s,
             breach_score=settings.breach_score,
+            keep_alive=settings.audit_keep_alive,
+            num_ctx=settings.audit_num_ctx,
         ),
-        vault=QuarantineVault(settings.vault_dir),
-        agent_pid=args.pid,
-        workspace=args.workspace,
-        intent=args.intent,
+        vault=QuarantineVault(
+            settings.vault_dir,
+            key=vault_key,
+            max_mirror_bytes=settings.max_mirror_bytes or None,
+        ),
+        max_strikes=settings.max_strikes,
+        kill_on_breach=settings.kill_on_breach,
+        max_pending_audits=settings.max_pending_audits,
     )
-    incident = orchestrator.run(Sniffer(args.telemetry).windows())
-    return 1 if incident else 0
+    pids = [pid for pid, _ in args.agents]
+    for pid in pids:
+        orchestrator.register(pid)  # pin each agent's identity before anything can recycle its PID
+    stop = threading.Event()
+
+    def all_quarantined() -> bool:
+        return all(orchestrator.state_of(pid) is AgentState.QUARANTINED for pid in pids)
+
+    if args.tui:
+        events = merged_events(
+            args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, lambda: False
+        )
+        runner = threading.Thread(target=orchestrator.run, args=(events,), name="cassandra-run", daemon=True)
+        runner.start()
+        try:
+            CassandraApp(orchestrator, pids).run()
+        finally:
+            stop.set()
+            runner.join(timeout=10)
+        return 1 if orchestrator.incidents else 0
+
+    try:
+        orchestrator.run(
+            merged_events(
+                args.agents, args.intent, args.workspace, args.intents, args.workspaces, stop, all_quarantined
+            )
+        )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+    return 1 if orchestrator.incidents else 0
 
 
 if __name__ == "__main__":
