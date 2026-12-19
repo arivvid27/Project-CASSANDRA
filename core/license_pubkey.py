@@ -1,8 +1,3 @@
-"""The vendor's license-verification key (public half only; safe to ship).
+"""The vendor's license-verification key (public half only; safe to ship)."""
 
-Run ``python tools/license_gen.py keygen --out <private-key-file> --install`` once to create your
-signing key pair and write the public key here. Keep the private key OFF this machine's repo.
-While this is empty no license can validate, so CASSANDRA refuses to run guarding commands.
-"""
-
-PUBLIC_KEY_HEX = ""
+PUBLIC_KEY_HEX = "69b7c01add9f510f98cb3fbe662cf9c5fb64d3a4afcee6f386d38295d072cee0"
