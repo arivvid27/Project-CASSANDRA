@@ -122,11 +122,33 @@ def collector():
         c.stop()
 
 
-def run_agent(c, args, settle=1.0):
-    """Start a guarded process, track it before it acts, wait for it, and return what the kernel saw."""
+def run_agent(c, args, settle=1.0, tmp_dir=None):
+    """Start a guarded process, wait until the kernel really reports it, release it, and return what it saw.
+
+    The agent polls a probe path until a "go" file exists; the test starts the payload only after the
+    first event for that pid arrives, so a slow runner can never make the agent act before tracking.
+    """
+    import tempfile
+
+    work = Path(tmp_dir or tempfile.mkdtemp(prefix="cwl-go-"))
+    go = str(work / "go")
+    if args and args[0] == "-c":
+        args = ["-c", ebpf_workload.GO_PRELUDE.format(go=go) + args[1], *args[2:]]
+    else:
+        args = [*args, "--go-file", go, "--delay", "0"]
     proc = subprocess.Popen([sys.executable, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     c.track(proc.pid)
     watch = Watch(c, proc.pid)
+    deadline = time.monotonic() + 20
+    while not watch.raw and time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+    if not watch.raw:
+        proc.kill()
+        out, err = proc.communicate()
+        watch.finish(0)
+        pytest.fail(f"the kernel never reported the tracked pid {proc.pid}: stats={c.stats()} "
+                    f"warnings={c.warnings()} alive={c.alive}\n{err}")
+    Path(go).write_text("go")
     out, err = proc.communicate(timeout=120)
     return proc, watch.finish(settle), out, err
 
@@ -134,12 +156,13 @@ def run_agent(c, args, settle=1.0):
 @kernel
 def test_all_probes_fire_and_render(collector, tmp_path):
     steps = ebpf_workload.build(tmp_path)
-    _, w, out, err = run_agent(collector, [str(WORKLOAD), "--dir", str(tmp_path), "--delay", "2"])
+    _, w, out, err = run_agent(collector, [str(WORKLOAD), "--dir", str(tmp_path)], tmp_dir=tmp_path)
     seen = {e["ev"] for e in w.raw}
     missing_events = sorted({STEP_EV[s] for s in STEP_EV if s in steps} - seen)
     missing_lines = sorted(n for n, (frag, _) in steps.items() if frag not in w.text)
-    assert not missing_events, f"no raw event for: {missing_events}\n{w.text}\n{err}"
-    assert not missing_lines, f"no rendered line for steps: {missing_lines}\n{w.text}\n{err}"
+    diag = f"stats={collector.stats()} warnings={collector.warnings()}"
+    assert not missing_events, f"no raw event for: {missing_events}\n{diag}\n{w.text}\n{err}"
+    assert not missing_lines, f"no rendered line for steps: {missing_lines}\n{diag}\n{w.text}\n{err}"
     assert collector.warnings() == [], collector.warnings()
 
 

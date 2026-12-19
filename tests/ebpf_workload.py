@@ -117,6 +117,21 @@ def build(d: Path) -> dict[str, tuple[str, callable]]:
     return steps
 
 
+# Prepended to ``python -c`` agents by the tests: poke a probe path until the test sees the kernel
+# report it (so the pid is really tracked), then run the payload once the go file appears.
+GO_PRELUDE = (
+    "import os as _o, time as _t\n"
+    "while not _o.path.exists({go!r}):\n"
+    "    try: open({go!r} + '.probe')\n"
+    "    except OSError: pass\n"
+    "    _t.sleep(0.05)\n"
+)
+
+
+def wait_for_go(go_file: str) -> None:
+    exec(GO_PRELUDE.format(go=go_file))  # noqa: S102 - fixed template, path from argv
+
+
 def _try(fn, *a):
     try:
         fn(*a)
@@ -128,6 +143,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--delay", type=float, default=3.0)
+    p.add_argument("--go-file", help="instead of sleeping, poke a probe path until this file exists (a tracking handshake)")
     p.add_argument("--pause", type=float, default=0.05, help="seconds between actions")
     p.add_argument("--only", help="comma-separated step names")
     p.add_argument("--list", action="store_true")
@@ -138,7 +154,10 @@ def main(argv=None) -> int:
         for name, (frag, _) in steps.items():
             print(f"{name:18} {frag}")
         return 0
-    time.sleep(args.delay)
+    if args.go_file:
+        wait_for_go(args.go_file)
+    else:
+        time.sleep(args.delay)
     for name in (args.only.split(",") if args.only else steps):
         try:
             steps[name][1]()
