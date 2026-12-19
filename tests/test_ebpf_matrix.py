@@ -147,7 +147,7 @@ def test_all_probes_fire_and_render(collector, tmp_path):
 def test_only_tracked_trees_are_seen(collector, tmp_path):
     marker = "cwl-untracked-marker"
     stranger = subprocess.Popen([sys.executable, "-c", f"import time,subprocess;time.sleep(1.5);subprocess.run(['/bin/echo','{marker}'])"])
-    _, w, _, _ = run_agent(collector, ["-c", "import subprocess;subprocess.run(['/bin/echo','cwl-tracked-marker'])"])
+    _, w, _, _ = run_agent(collector, ["-c", "import time,subprocess;time.sleep(1.5);subprocess.run(['/bin/echo','cwl-tracked-marker'])"])
     stranger.wait(timeout=20)
     assert "cwl-tracked-marker" in w.text
     assert marker not in w.text and all(e["root"] == w.pid for e in w.raw)
@@ -156,6 +156,7 @@ def test_only_tracked_trees_are_seen(collector, tmp_path):
 @kernel
 def test_grandchildren_and_daemonised_children_are_followed(collector):
     code = ("import os,time\n"
+            "time.sleep(1.5)\n"  # let the collector track this pid first
             "if os.fork()==0:\n"
             "    if os.fork()==0:\n"
             "        time.sleep(0.5); os.execv('/bin/echo',['echo','cwl-grandchild'])\n"
