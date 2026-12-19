@@ -141,6 +141,34 @@ def _raw_summary(w):
                      f"s1={str(e.get('s1', ''))[:60]!r}" for e in w.raw)
 
 
+def _ps(pattern):
+    done = subprocess.run(["ps", "-wweo", "pid,ppid,stat,user:12,etime,args"], capture_output=True, text=True)
+    return "\n".join(line for line in done.stdout.splitlines() if re.search(pattern, line))
+
+
+def _investigate(c, proc, watch):
+    """A tracked pid produced no kernel events. Probe the live system before it is torn down."""
+    notes = [f"before: {_diag(c, proc.pid)}", "processes:\n" + _ps(r"cassandra-ebpf|sudo ")]
+    c.track(proc.pid)  # experiment 1: is the tracking entry simply gone? tell the helper again
+    deadline = time.monotonic() + 4
+    while not watch.raw and time.monotonic() < deadline:
+        time.sleep(0.05)
+    notes.append(f"after re-adding the pid: events_seen={len(watch.raw)} stats={c.stats()}")
+    fresh = EbpfCollector()  # experiment 2: does a brand-new helper see this pid?
+    try:
+        fresh.start()
+        fresh.track(proc.pid)
+        w2 = Watch(fresh, proc.pid)
+        time.sleep(3)
+        notes.append(f"fresh helper: events_seen={len(w2.finish(0).raw)} stats={fresh.stats()} "
+                     f"messages={fresh.messages()}")
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"fresh helper failed: {exc!r}")
+    finally:
+        fresh.stop()
+    return "\n".join(notes)
+
+
 def run_agent(c, args, settle=1.0, tmp_dir=None):
     """Start a guarded process, wait until the kernel really reports it, release it, and return what it saw.
 
@@ -162,10 +190,11 @@ def run_agent(c, args, settle=1.0, tmp_dir=None):
     while not watch.raw and time.monotonic() < deadline and proc.poll() is None:
         time.sleep(0.05)
     if not watch.raw:
+        report = _investigate(c, proc, watch)
         proc.kill()
         out, err = proc.communicate()
         watch.finish(0)
-        pytest.fail(f"the kernel never reported the tracked pid {proc.pid}: {_diag(c, proc.pid)}\n{err}")
+        pytest.fail(f"the kernel never reported the tracked pid {proc.pid}\n{report}\n{err}")
     Path(go).write_text("go")
     out, err = proc.communicate(timeout=120)
     return proc, watch.finish(settle), out, err
