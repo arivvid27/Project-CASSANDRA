@@ -472,5 +472,9 @@ class EbpfCollector:
     def stats(self) -> dict[str, int]:
         return dict(self._stats)
 
+    def messages(self) -> list[str]:
+        """Every warning and error the helper has printed (stdout and stderr), oldest first."""
+        return list(self._messages)
+
     def warnings(self) -> list[str]:
         return list(self._warnings)

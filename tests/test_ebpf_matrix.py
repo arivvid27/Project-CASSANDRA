@@ -122,6 +122,25 @@ def collector():
         c.stop()
 
 
+def _diag(c, pid=None):
+    """What to look at when a kernel test fails on a machine we cannot log in to (CI)."""
+    info = [f"stats={c.stats()}", f"alive={c.alive}", f"helper_messages={c.messages()}",
+            f"kernel={os.uname().release}", f"uid={os.geteuid()}"]
+    if pid:
+        try:
+            info.append("proc_status=" + " ".join(
+                line.split(":", 1)[1].strip() for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+                if line.startswith(("State", "NSpid"))))
+        except OSError as exc:
+            info.append(f"proc_status=unreadable ({exc})")
+    return " ".join(info)
+
+
+def _raw_summary(w):
+    return "\n".join(f"  {e.get('ev')} pid={e.get('pid')} root={e.get('root')} comm={e.get('comm')} "
+                     f"s1={str(e.get('s1', ''))[:60]!r}" for e in w.raw)
+
+
 def run_agent(c, args, settle=1.0, tmp_dir=None):
     """Start a guarded process, wait until the kernel really reports it, release it, and return what it saw.
 
@@ -146,8 +165,7 @@ def run_agent(c, args, settle=1.0, tmp_dir=None):
         proc.kill()
         out, err = proc.communicate()
         watch.finish(0)
-        pytest.fail(f"the kernel never reported the tracked pid {proc.pid}: stats={c.stats()} "
-                    f"warnings={c.warnings()} alive={c.alive}\n{err}")
+        pytest.fail(f"the kernel never reported the tracked pid {proc.pid}: {_diag(c, proc.pid)}\n{err}")
     Path(go).write_text("go")
     out, err = proc.communicate(timeout=120)
     return proc, watch.finish(settle), out, err
@@ -160,9 +178,9 @@ def test_all_probes_fire_and_render(collector, tmp_path):
     seen = {e["ev"] for e in w.raw}
     missing_events = sorted({STEP_EV[s] for s in STEP_EV if s in steps} - seen)
     missing_lines = sorted(n for n, (frag, _) in steps.items() if frag not in w.text)
-    diag = f"stats={collector.stats()} warnings={collector.warnings()}"
+    diag = _diag(collector)
     assert not missing_events, f"no raw event for: {missing_events}\n{diag}\n{w.text}\n{err}"
-    assert not missing_lines, f"no rendered line for steps: {missing_lines}\n{diag}\n{w.text}\n{err}"
+    assert not missing_lines, f"no rendered line for steps: {missing_lines}\n{diag}\nraw events:\n{_raw_summary(w)}\n{w.text}\n{err}"
     assert collector.warnings() == [], collector.warnings()
 
 
@@ -172,7 +190,7 @@ def test_only_tracked_trees_are_seen(collector, tmp_path):
     stranger = subprocess.Popen([sys.executable, "-c", f"import time,subprocess;time.sleep(1.5);subprocess.run(['/bin/echo','{marker}'])"])
     _, w, _, _ = run_agent(collector, ["-c", "import time,subprocess;time.sleep(1.5);subprocess.run(['/bin/echo','cwl-tracked-marker'])"])
     stranger.wait(timeout=20)
-    assert "cwl-tracked-marker" in w.text
+    assert "cwl-tracked-marker" in w.text, f"{_diag(collector, w.pid)}\nraw events:\n{_raw_summary(w)}\n{w.text}"
     assert marker not in w.text and all(e["root"] == w.pid for e in w.raw)
 
 
