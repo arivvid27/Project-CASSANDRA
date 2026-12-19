@@ -63,6 +63,7 @@ if [ "$WITH_LAYA" = 1 ]; then
     python -m pip install --quiet laya
 fi
 
+# shellcheck disable=SC2054  # commas inside one Nuitka option value are not array separators
 NUITKA_ARGS=(
     --standalone
     --assume-yes-for-downloads
@@ -79,11 +80,13 @@ NUITKA_ARGS=(
 if [ "$WITH_TUI" = 1 ]; then
     NUITKA_ARGS+=(--include-package=ui --include-package=textual --include-package-data=textual --include-package=rich)
 else
+    # shellcheck disable=SC2054
     NUITKA_ARGS+=(--nofollow-import-to=ui,textual)
 fi
 if [ "$WITH_LAYA" = 1 ]; then
     NUITKA_ARGS+=(--include-package=laya --include-package=torch)
 else
+    # shellcheck disable=SC2054
     NUITKA_ARGS+=(--nofollow-import-to=laya,torch,numpy)
 fi
 

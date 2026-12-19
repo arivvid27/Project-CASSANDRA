@@ -73,7 +73,7 @@ if [ -e "$PREFIX" ]; then rm -rf "${PREFIX}.prev"; mv "$PREFIX" "${PREFIX}.prev"
 mv "$NEW" "$PREFIX"
 ln -sfn "$PREFIX/cassandra" /usr/local/bin/cassandra
 getcap "$PREFIX/bin/cassandra-ebpf"
-if findmnt -T "$PREFIX" -no OPTIONS | grep -qw nosuid; then
+if grep -qw nosuid < <(findmnt -T "$PREFIX" -no OPTIONS); then
     warn "$PREFIX is on a nosuid mount: the kernel ignores file capabilities there. The systemd unit still works (it grants the capabilities itself), but running the helper directly will not."
 fi
 
