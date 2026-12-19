@@ -12,6 +12,7 @@ does guarantee is that nobody can *forge* a valid license without the vendor's p
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -190,14 +191,17 @@ def _read_states(lic: License, key: bytes) -> tuple[list[tuple[float, float]], b
 def _write_states(lic: License, key: bytes, first: float, last: float) -> None:
     body = json.dumps({"id": lic.id, "first_run": first, "last_seen": last, "mac": _mac(key, lic.id, first, last)})
     for path in _state_paths(lic.id):
+        # unique per writer: two processes starting at once must never truncate each other's file
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            tmp = path.with_name(path.name + ".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as fh:
                 fh.write(body)
             os.replace(tmp, path)
         except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
             continue  # a read-only location must not break a license that is otherwise valid
 
 
@@ -290,7 +294,7 @@ def activate(path: Path | str | None = None, now: float | None = None) -> Status
             return _last
         try:
             _text, _path = found.read_text(), found
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # unreadable, a directory, or not text at all
             _text, _path = None, None
             _last = Status(False, f"cannot read license: {exc}", None, None, time.time() if now is None else now)
             return _last

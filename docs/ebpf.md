@@ -241,6 +241,10 @@ sudo -E env "PATH=$PATH" uv run --with pytest python -m pytest tests/test_ebpf.p
 The real-kernel test (`test_real_kernel_sees_exec_open_connect_and_chmod`) skips unless the helper
 is built and runnable without a password.
 
+The privileged matrix `tests/test_ebpf_matrix.py` and the workload `tests/ebpf_workload.py` trigger every
+probe, including the ones listed above as not triggered live; see [testing.md](testing.md) for how to
+run them and what each checks.
+
 ### Demo
 
 ```bash

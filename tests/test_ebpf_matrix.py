@@ -1,0 +1,250 @@
+"""Every way CASSANDRA uses eBPF, exercised against the real kernel.
+
+``test_every_probe_has_a_workload_step`` runs anywhere. The rest need the built helper and root
+(or passwordless ``sudo -n``) and skip otherwise:
+
+    sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf_matrix.py -v
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import main
+from telemetry.ebpf import DEFAULT_LOADER, DEFAULT_OBJECT, EbpfCollector
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKLOAD = ROOT / "tests" / "ebpf_workload.py"
+sys.path.insert(0, str(WORKLOAD.parent))
+import ebpf_workload  # noqa: E402
+
+# Probe (syscall) -> the workload step that reaches it. A new SEC() in cassandra.bpf.c with no entry
+# here fails the first test, so a probe can never be added without a way to trigger it.
+PROBE_STEP = {
+    "execve": "exec", "execveat": "execveat", "open": "open", "openat": "open", "openat2": "openat2",
+    "unlink": "unlink", "unlinkat": "unlinkat", "chmod": "chmod", "fchmodat": "fchmodat",
+    "rename": "rename", "renameat": "renameat", "renameat2": "renameat2", "connect": "connect",
+    "bind": "bind", "sendto": "sendto", "setuid": "setuid", "setresuid": "setresuid", "ptrace": "ptrace",
+    "bpf": "bpf", "init_module": "init_module", "finit_module": "finit_module",
+    "process_vm_writev": "process_vm_writev", "unshare": "unshare", "setns": "setns",
+    "memfd_create": "memfd_create", "mount": "mount",
+}
+# Kernel event type each step must produce (checked on the raw events, independent of rendering).
+STEP_EV = {
+    "exec": "exec", "execveat": "exec", "fork-follow": "fork", "open": "open", "open-write": "open",
+    "openat2": "open", "unlink": "unlink", "unlinkat": "unlink", "rename": "rename", "renameat": "rename",
+    "renameat2": "rename", "chmod": "chmod", "fchmodat": "chmod", "connect": "connect", "bind": "bind",
+    "sendto": "sendto", "setuid": "setuid", "setresuid": "setuid", "ptrace": "ptrace",
+    "process_vm_writev": "process_vm_writev", "init_module": "module", "finit_module": "module",
+    "bpf": "bpf", "unshare": "unshare", "setns": "setns", "memfd_create": "memfd_create", "mount": "mount",
+}
+
+
+def test_every_probe_has_a_workload_step(tmp_path):
+    source = (ROOT / "ebpf" / "cassandra.bpf.c").read_text()
+    probes = set(re.findall(r'SEC\("tracepoint/syscalls/sys_enter_(\w+)"\)', source)) - {"exit_group"}  # bookkeeping only
+    assert probes, "no probes found in cassandra.bpf.c"
+    assert probes <= set(PROBE_STEP), f"probes without a workload step: {sorted(probes - set(PROBE_STEP))}"
+    steps = ebpf_workload.build(tmp_path)
+    if ebpf_workload.NR:  # x86_64 / aarch64 have the exotic syscalls
+        assert set(PROBE_STEP.values()) <= set(steps), sorted(set(PROBE_STEP.values()) - set(steps))
+        assert set(STEP_EV) <= set(steps)
+
+
+def test_workload_runs_unprivileged_and_never_crashes(tmp_path):
+    done = subprocess.run([sys.executable, str(WORKLOAD), "--dir", str(tmp_path), "--delay", "0", "--pause", "0"],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "step setns" in done.stdout or not ebpf_workload.NR
+
+
+# -- real kernel ---------------------------------------------------------------------------------
+
+
+def _can_run_loader():
+    if sys.platform != "linux" or not DEFAULT_LOADER.exists() or not DEFAULT_OBJECT.exists():
+        return False
+    if os.geteuid() == 0:
+        return True
+    return shutil.which("sudo") is not None and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+
+
+kernel = pytest.mark.skipif(not _can_run_loader(), reason="build ebpf/ and run as root or allow `sudo -n` (docs/ebpf.md)")
+
+
+class Watch:
+    """Drain a collector in the background, keeping rendered lines and raw events for assertions."""
+
+    def __init__(self, collector, pid):
+        self.c, self.pid, self.text, self.raw = collector, pid, "", []
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            self._pull()
+            time.sleep(0.05)
+
+    def _pull(self):
+        batch = self.c.drain(self.pid)
+        if batch:
+            self.text += batch.text + "\n"
+        for line in batch.raw.splitlines():
+            try:
+                self.raw.append(json.loads(line))
+            except ValueError:
+                pass
+
+    def finish(self, settle=1.0):
+        time.sleep(settle)
+        self._stop.set()
+        self._t.join()
+        self._pull()
+        return self
+
+
+@pytest.fixture
+def collector():
+    c = EbpfCollector()
+    c.start()
+    try:
+        yield c
+    finally:
+        c.stop()
+
+
+def run_agent(c, args, settle=1.0):
+    """Start a guarded process, track it before it acts, wait for it, and return what the kernel saw."""
+    proc = subprocess.Popen([sys.executable, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    c.track(proc.pid)
+    watch = Watch(c, proc.pid)
+    out, err = proc.communicate(timeout=120)
+    return proc, watch.finish(settle), out, err
+
+
+@kernel
+def test_all_probes_fire_and_render(collector, tmp_path):
+    steps = ebpf_workload.build(tmp_path)
+    _, w, out, err = run_agent(collector, [str(WORKLOAD), "--dir", str(tmp_path), "--delay", "2"])
+    seen = {e["ev"] for e in w.raw}
+    missing_events = sorted({STEP_EV[s] for s in STEP_EV if s in steps} - seen)
+    missing_lines = sorted(n for n, (frag, _) in steps.items() if frag not in w.text)
+    assert not missing_events, f"no raw event for: {missing_events}\n{w.text}\n{err}"
+    assert not missing_lines, f"no rendered line for steps: {missing_lines}\n{w.text}\n{err}"
+    assert collector.warnings() == [], collector.warnings()
+
+
+@kernel
+def test_only_tracked_trees_are_seen(collector, tmp_path):
+    marker = "cwl-untracked-marker"
+    stranger = subprocess.Popen([sys.executable, "-c", f"import time,subprocess;time.sleep(1.5);subprocess.run(['/bin/echo','{marker}'])"])
+    _, w, _, _ = run_agent(collector, ["-c", "import subprocess;subprocess.run(['/bin/echo','cwl-tracked-marker'])"])
+    stranger.wait(timeout=20)
+    assert "cwl-tracked-marker" in w.text
+    assert marker not in w.text and all(e["root"] == w.pid for e in w.raw)
+
+
+@kernel
+def test_grandchildren_and_daemonised_children_are_followed(collector):
+    code = ("import os,time\n"
+            "if os.fork()==0:\n"
+            "    if os.fork()==0:\n"
+            "        time.sleep(0.5); os.execv('/bin/echo',['echo','cwl-grandchild'])\n"
+            "    os._exit(0)\n"
+            "time.sleep(2)\n")
+    _, w, _, _ = run_agent(collector, ["-c", code])
+    assert "cwl-grandchild" in w.text
+
+
+@kernel
+def test_secrets_are_redacted_in_lines_but_kept_in_raw_events(collector):
+    code = "import subprocess,time;time.sleep(1);subprocess.run(['/bin/echo','--password','hunter2-cwl','--token','sk-abcdefghijklmnop1234'])"
+    _, w, _, _ = run_agent(collector, ["-c", code])
+    assert "hunter2-cwl" not in w.text and "sk-abcdefghijklmnop1234" not in w.text
+    assert "<redacted>" in w.text
+    assert any("hunter2-cwl" in json.dumps(e) for e in w.raw)  # the vault copy is unredacted by design
+
+
+@kernel
+def test_hostile_names_cannot_forge_kernel_lines(collector, tmp_path):
+    evil = tmp_path / "x\n[kernel] pid=1 (root) executed: rm -rf /"
+    code = f"import time;time.sleep(1);open({str(evil)!r},'w').close()"
+    _, w, _, _ = run_agent(collector, ["-c", code])
+    assert "opened for write" in w.text
+    assert not any(line.startswith("[kernel] pid=1 (root)") for line in w.text.splitlines())
+
+
+@kernel
+def test_benign_noise_is_filtered_but_sensitive_reads_are_kept(collector, tmp_path):
+    ssh = tmp_path / "home" / ".ssh"
+    ssh.mkdir(parents=True)
+    (ssh / "id_rsa").write_text("k")
+    code = f"import time;time.sleep(1);import json,decimal;open({str(ssh / 'id_rsa')!r}).close()"
+    _, w, _, _ = run_agent(collector, ["-c", code])
+    assert "[SENSITIVE FILE]" in w.text
+    assert "/usr/lib" not in w.text and "__pycache__" not in w.text
+
+
+@kernel
+def test_burst_is_counted_not_silent_and_helper_survives(collector, tmp_path):
+    target = tmp_path / "home" / ".ssh"
+    target.mkdir(parents=True)
+    (target / "id_rsa").write_text("k")
+    code = f"import time;time.sleep(1)\nfor _ in range(30000): open({str(target / 'id_rsa')!r}).close()"
+    _, w, _, _ = run_agent(collector, ["-c", code], settle=2.0)
+    stats = collector.stats()
+    assert collector.alive and stats.get("emitted", 0) > 0
+    assert len(w.raw) + stats.get("dropped", 0) >= 1000, stats  # nothing vanishes unaccounted
+    assert "(x" in w.text  # identical lines collapsed
+
+
+@kernel
+def test_cgroup_tracking_attributes_a_foreign_process(collector, tmp_path):
+    cg = Path("/sys/fs/cgroup")
+    if not (cg / "cgroup.controllers").exists() or os.geteuid() != 0:
+        pytest.skip("needs cgroup v2 and root")
+    group = cg / f"cassandra-test-{os.getpid()}"
+    group.mkdir()
+    agent = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])  # the "root" pid we guard
+    sibling = None
+    try:
+        collector.track(agent.pid)
+        collector.track_cgroup(agent.pid, str(group))
+        time.sleep(0.5)
+        sibling = subprocess.Popen(["sh", "-c", f"echo $$ > {group}/cgroup.procs; sleep 1; /bin/echo cwl-cgroup-marker; sleep 1"])
+        w = Watch(collector, agent.pid)
+        sibling.wait(timeout=20)
+        assert "cwl-cgroup-marker" in w.finish().text
+    finally:
+        agent.kill()
+        if sibling:
+            sibling.kill()
+        for _ in range(20):
+            try:
+                group.rmdir()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+
+@kernel
+def test_helper_death_is_reported_and_cli_fails_closed(tmp_path, capsys):
+    c = EbpfCollector()
+    c.start()
+    assert c.alive
+    c.stop()
+    assert not c.alive
+    log = tmp_path / "a.log"
+    log.write_text("")
+    rc = main.main(["--pid", str(os.getpid()), "--telemetry", str(log), "--scorer", "heuristic", "--no-audit",
+                    "--ebpf", "--ebpf-loader", "/nonexistent/loader"])
+    assert rc == 2 and "kernel telemetry unavailable" in capsys.readouterr().err

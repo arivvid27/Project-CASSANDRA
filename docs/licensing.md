@@ -150,6 +150,9 @@ and keep the `ledger` to spot repeat requests.
 
 ## Development and tests
 
+How to stress every case (valid, free, expired, tampered, missing, trial) is in [testing.md](testing.md).
+
+
 The test suite generates a throwaway key and issues itself an all-features license (`tests/conftest.py`),
 so it exercises the real check rather than a bypass. Never add a "skip license" environment variable:
 it would be the first thing anyone looked for.

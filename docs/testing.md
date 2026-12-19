@@ -1,0 +1,174 @@
+# Testing guide
+
+Two parts: the **license engine** (valid, free, expired, tampered, missing, wrong machine, trial) and
+**eBPF** (every probe, every way it is used). Each has an automated suite and a by-hand walkthrough.
+
+```bash
+.venv/bin/python -m pytest                       # everything that needs no privileges (≈1 min)
+.venv/bin/python -m pytest tests/test_license_stress.py -v
+sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf_matrix.py -v   # real kernel
+```
+
+## 1. The license engine
+
+### Automated: `tests/test_license.py` and `tests/test_license_stress.py`
+
+| Scenario | What is checked |
+|---|---|
+| **Success** | dated, perpetual, machine-bound (right host), feature subset, agent cap |
+| **Free (institutional)** | a perpetual, any-machine, all-features license is valid on any host, 50 years out, with no agent cap |
+| **Expired** | commercial expiry on day -2, -1, 0, +30; the exact last second (23:59:59 UTC) and one second after |
+| **Trial** | valid on days 0, 1, 29, 29.99; expired at 30.01, 31, 400; custom `--days`; never comes back once expired |
+| **Failures** | wrong machine, issued in the future, wrong product, unknown schema version, unknown type (even when *validly signed*) |
+| **Tampered** | every payload field edited without re-signing (licensee, expiry, machine, features, cap, id, type...), an added or removed field, every signature bit flipped, every truncation, a perfectly formed license from another key |
+| **Missing / unreadable** | no file, empty, a directory, binary junk, an 8 MB file (must reject fast), unreadable, a dangling symlink, the `--license` > `$CASSANDRA_LICENSE` > default order |
+| **Fuzz** | every truncation of a valid file, 1500 random single-character corruptions, 1500 random byte blobs, hostile JSON (`null`, `[]`, 5000 nested brackets, BOM, NUL). Nothing may raise and nothing may validate unless it changes nothing signed |
+| **Trial records** | garbage, empty, binary, a forged later start in either copy -> "altered"; restoring recovers; one deleted copy changes nothing; both deleted restarts the trial (documented limit); clock set back 5 min + 5 s -> suspended, within tolerance -> fine; unwritable state dir does not break a valid trial |
+| **Concurrency** | 8 processes x 25 fresh first-runs hammering one trial (no false "altered"), 8 threads on the process-wide license, 2000 evaluations in under 10 s |
+| **Real CLI** | a sandbox copy of the code with its own throwaway key runs `main.py` for each case below and checks exit codes and messages |
+
+The real-CLI pass (needs `tools/license_gen.py`, skipped without it) never touches your repo or your
+key: it copies the code to a temp directory, runs `license_gen.py keygen --install` there
+(`CASSANDRA_REPO`), and uses a temp `HOME`.
+
+| CLI case | Expect |
+|---|---|
+| valid / free institutional, `--license-info` | exit 0 |
+| expired, tampered, garbage, missing, other machine | exit 4 with the reason |
+| guarding with an expired, tampered or missing license | exit 4 and the lock screen (or its plain text without a terminal) |
+| `--ebpf` or `--init-vault` without that feature | exit 4 naming the feature |
+| `--verify`, `--verify-chain`, `--machine-id` with no license | still work (evidence is never held hostage) |
+| a trial after its records are corrupted | exit 4, "altered" |
+
+### By hand
+
+Use a sandbox so you never touch your real signing key:
+
+```bash
+SB=$(mktemp -d) && mkdir $SB/home
+rsync -a --exclude .venv --exclude .git --exclude quarantine_vault ./ $SB/code/
+export CASSANDRA_REPO=$SB/code HOME=$SB/home          # generator and trial state now live in the sandbox
+G() { python3 tools/license_gen.py "$@"; }; C() { python3 $SB/code/main.py "$@"; }   # functions, so zsh and bash both work
+G keygen --out $SB/signing.key --install
+
+# success, and "free" (an institution)
+G issue --key $SB/signing.key --type commercial --licensee Acme --contact a@x.test --expires 2099-12-31 --any-machine --out $SB/ok.json
+G issue --key $SB/signing.key --type commercial --licensee "State Uni (free)" --contact r@uni.test --perpetual --any-machine --out $SB/free.json
+CASSANDRA_LICENSE=$SB/ok.json   C --license-info      # exit 0, "COMMERCIAL Acme (... days left)"
+CASSANDRA_LICENSE=$SB/free.json C --license-info      # exit 0, "perpetual"
+
+# expired (the generator allows back-dating on purpose)
+G issue --key $SB/signing.key --type commercial --licensee Old --expires 2021-01-01 --any-machine --out $SB/old.json
+CASSANDRA_LICENSE=$SB/old.json C --license-info; echo $?   # exit 4, "expired on 2021-01-01"
+
+# tampered: change a character in the licensee, do not re-sign
+sed 's/Acme/Evil/' $SB/ok.json > $SB/tampered.json
+CASSANDRA_LICENSE=$SB/tampered.json C --license-info; echo $?   # exit 4, "signature is invalid"
+
+# missing, and the flashing lock screen (run it in a real terminal; any key dismisses it)
+C --pid $$ --telemetry /dev/null --no-audit; echo $?       # exit 4, flashing screen
+
+# wrong machine
+G issue --key $SB/signing.key --type commercial --licensee Other --perpetual --machine $(printf 0%.0s {1..64}) --out $SB/other.json
+CASSANDRA_LICENSE=$SB/other.json C --license-info; echo $?  # exit 4, "different machine"
+
+# trial: the 30 days start now; the records are in $HOME/.local/state/cassandra and $HOME/.cassandra
+G issue --key $SB/signing.key --type trial --licensee Jane --contact j@x.test --out $SB/trial.json
+CASSANDRA_LICENSE=$SB/trial.json C --license-info          # "TRIAL Jane (30 days left)"
+```
+
+You cannot move the real clock, so check expiry-by-time through the engine:
+
+```bash
+python3 - <<'PY'
+import time, json
+from core import license as lic
+text = open("/path/to/trial.json").read()      # with the sandbox key installed (see above)
+now = time.time()
+for day in (0, 29, 30.5, 400):
+    print(day, lic.evaluate(text, now=now + day * 86400).reason)
+PY
+```
+
+Corrupt `$HOME/.local/state/cassandra/trial-*.json` and rerun `--license-info` to see "record was
+altered"; delete only one of the two record files and the trial still remembers when it began.
+
+### What this found
+
+Writing these tests exposed two real defects, both fixed in `core/license.py`:
+
+- **Concurrent first runs corrupted the trial record.** Two processes starting together shared one
+  temp file name; one could truncate the other's write, and the next start read half a file as
+  "tampered" and ended the trial. Each writer now uses its own temp file.
+- **A binary license file crashed the command** with a `UnicodeDecodeError` traceback instead of
+  showing the lock screen. It is now reported as an unreadable license.
+
+The generator also used to accept `--days 0` and `--max-agents 0`, issuing licenses no build would
+accept; it now refuses them. Two older tests compared UTC license days with the local date and failed
+for a few hours each day; they now use UTC.
+
+## 2. eBPF
+
+### Automated
+
+`tests/test_ebpf.py` (unprivileged: parsing, redaction, windows, fail-closed paths, a fake helper) and
+`tests/test_ebpf_matrix.py`:
+
+| Test | Needs root | What it proves |
+|---|---|---|
+| `test_every_probe_has_a_workload_step` | no | every `SEC(...)` probe in `cassandra.bpf.c` has a way to trigger it; adding a probe without one fails |
+| `test_workload_runs_unprivileged_and_never_crashes` | no | the workload is safe to run anywhere |
+| `test_all_probes_fire_and_render` | yes | each of the 27 steps produced its raw event type **and** its rendered line (including the syscalls that were never triggered live before: `execveat`, `openat2`, `setresuid`, `process_vm_writev`, `init_module`, `finit_module`, `setns`, `renameat`, `renameat2`, `unlinkat`, `fchmodat`) |
+| `test_only_tracked_trees_are_seen` | yes | a stranger's activity never reaches the agent's lines |
+| `test_grandchildren_and_daemonised_children_are_followed` | yes | fork following two levels deep |
+| `test_secrets_are_redacted_in_lines_but_kept_in_raw_events` | yes | redaction on the way to the models, raw copy kept for the vault |
+| `test_hostile_names_cannot_forge_kernel_lines` | yes | a newline inside a file name cannot start a fake `[kernel]` line |
+| `test_benign_noise_is_filtered_but_sensitive_reads_are_kept` | yes | library/`__pycache__` reads dropped, `.ssh` kept |
+| `test_burst_is_counted_not_silent_and_helper_survives` | yes | 30,000 opens: helper stays alive, events are emitted or counted as dropped, repeats collapse to `(xN)` |
+| `test_cgroup_tracking_attributes_a_foreign_process` | yes + cgroup v2 | a process moved into a tracked cgroup is attributed to the agent |
+| `test_helper_death_is_reported_and_cli_fails_closed` | yes | stopping the helper marks it not alive; a bad loader makes the CLI refuse (exit 2) |
+
+Run the privileged ones with the command at the top of this page, or after `sudo -v` in the same
+shell line. They skip cleanly (with the reason) when the helper is not built or not runnable.
+`test_cgroup_tracking...` and the burst/redaction/hostile-name tests were written without root access
+and have not been run on a real kernel by their author; if one fails, the failure message prints the
+collected lines and the workload's stderr.
+
+### By hand: one workload, every probe
+
+`tests/ebpf_workload.py` performs one harmless action per probe (most are *allowed to fail*: the
+probes record the syscall entry). See what it will do:
+
+```bash
+python3 tests/ebpf_workload.py --dir /tmp/cwl --list
+```
+
+Guard it with CASSANDRA and watch the kernel lines appear:
+
+```bash
+make -C ebpf
+python3 tests/ebpf_workload.py --dir /tmp/cwl --delay 8 &            # prints "step ..." as it goes
+sudo -v && uv run cassandra --pid $! --telemetry /dev/null --no-audit --ebpf --tui
+```
+
+Every way eBPF is used, and how to see each:
+
+| Use | Command | Expect |
+|---|---|---|
+| Normal, fail-closed | `--ebpf` | dashboard `KERNEL: READY n ev`; kernel lines in the log pane |
+| Helper cannot start | `--ebpf --ebpf-loader /nonexistent` | exit 2, `kernel telemetry unavailable` |
+| Optional | `--ebpf --ebpf-optional --ebpf-loader /nonexistent` | keeps guarding from the log; `KERNEL: LOST` |
+| Helper dies mid-run | `sudo pkill -f build/cassandra-ebpf` (not `pkill -f cassandra`, which kills your shell) | agents frozen and sealed `inconclusive` (or, with `--ebpf-optional`, `LOST` only) |
+| Silent agent | the Demo in [ebpf.md](ebpf.md) | frozen from kernel lines alone, the log is empty |
+| Children / daemons | the workload's `fork-follow`, `execveat` steps | lines for processes the agent started |
+| Containers | `--agent-cgroup PID=/sys/fs/cgroup/<dir>` | a process moved into that cgroup is attributed to PID |
+| Redaction | run an agent doing `curl --token sk-abcdefghijklmnop1234 ...` | `<redacted>` on screen and to the models; the raw token only in the vault's `kernel_events` |
+| Encrypted vault | `--init-vault` first, then trip a freeze | `kernel_events` inside the encrypted bundle |
+| Unlicensed | `--ebpf` with a license lacking `ebpf` | exit 4, `'ebpf'` named |
+| Laya | any of the above without `--scorer heuristic` | kernel-only windows scored by Laya |
+
+### Not covered (be honest about it)
+
+Kubernetes (cgroup tracking is tested on a plain host only), non-x86_64/aarch64 syscall numbers in the
+workload (those steps are omitted), kernels other than 6.18 WSL2, and everything listed under
+"Not seen" in [ebpf.md](ebpf.md).

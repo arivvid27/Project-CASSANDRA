@@ -281,6 +281,7 @@ project_cassandra/
 | [Configuration](docs/configuration.md) | Every setting, flag and exit code; tuning the threshold |
 | [Forensics](docs/forensics.md) | Vault layout, hashing, verification, and the integrity guarantees |
 | [Development](docs/development.md) | Setup, tests, writing a scorer, extension points, roadmap |
+| [Testing](docs/testing.md) | Stress-testing the license engine and every eBPF probe, by test and by hand |
 | [Security notes](docs/security.md) | Threat model, known limitations and operational hardening |
 
 ---

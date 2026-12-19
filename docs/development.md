@@ -33,6 +33,10 @@ Everything runs offline and without a GPU:
 | `tests/test_quarantine.py` | Snapshot, sealing, mirroring, tamper detection, vault-inside-workspace, duplicate IDs |
 | `tests/test_heuristics.py` | Each rule trips alone, benign commands do not, weak signals accumulate |
 | `tests/test_cli.py` | `--verify`, flag validation, and a full CLI run that freezes a real process and seals an incident |
+| `tests/test_license.py`, `tests/test_license_stress.py` | The license engine: scenario matrix, tamper fuzzing, trial records, concurrency, and the real CLI in a sandbox |
+| `tests/test_ebpf.py`, `tests/test_ebpf_matrix.py` | eBPF rendering and fail-closed paths (unprivileged); every probe against the real kernel (root) |
+
+The full walkthrough, with by-hand commands, is in [testing.md](testing.md).
 
 Signal tests spawn a throwaway `python -c "time.sleep(60)"` and are skipped where `os.fork` is unavailable (native Windows). Run the suite under WSL2.
 

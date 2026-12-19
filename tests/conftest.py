@@ -4,7 +4,7 @@ The real product refuses to run without one; tests exercise that same path inste
 """
 
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -29,7 +29,7 @@ def _signed(private, kind, licensee, contact, expires=None, trial_days=None, use
 
     payload = {
         "v": lic.SCHEMA, "product": lic.PRODUCT, "id": str(uuid.uuid4()), "type": kind,
-        "licensee": licensee, "contact": contact, "issued": (today or date.today()).isoformat(),
+        "licensee": licensee, "contact": contact, "issued": (today or datetime.now(timezone.utc).date()).isoformat(),
         "expires": expires, "features": sorted(lic.FEATURES if features is None else features),
         "max_agents": max_agents, "machine": machine,
     }
@@ -54,7 +54,7 @@ def licensed(tmp_path, monkeypatch):
     def issue(kind="commercial", install=True, key=None, **kw):
         """Sign a license; by default also point CASSANDRA at it and reload."""
         if kind == "commercial":
-            kw.setdefault("expires", (date.today() + timedelta(days=365)).isoformat())
+            kw.setdefault("expires", (datetime.now(timezone.utc).date() + timedelta(days=365)).isoformat())
         doc = _signed(key or private, kind, kw.pop("licensee", "Test Co"), kw.pop("contact", "t@example.com"), **kw)
         path = tmp_path / f"license-{next(counter)}.json"
         import json

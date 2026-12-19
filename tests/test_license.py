@@ -24,6 +24,11 @@ needs_generator = pytest.mark.skipif(license_gen is None, reason="tools/license_
 DAY = 86400
 
 
+def utc_today():
+    """Licenses count days in UTC, so tests must too (local midnight differs by up to a day)."""
+    return datetime.now(timezone.utc).date()
+
+
 def text_of(path):
     return path.read_text()
 
@@ -125,7 +130,7 @@ def test_trial_days_are_configurable(licensed):
 
 
 def test_trial_use_by_date_blocks_a_late_first_run(licensed):
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    yesterday = (utc_today() - timedelta(days=1)).isoformat()
     path = trial(licensed, use_by=yesterday)
     assert "trial offer ended" in lic.evaluate(text_of(path), now=time.time()).reason
 
@@ -151,7 +156,7 @@ def test_trial_record_tampering_ends_the_trial(licensed, tmp_path):
 
 
 def test_trial_survives_deleting_one_copy_of_its_record(licensed, tmp_path):
-    path = trial(licensed, today=date.today() - timedelta(days=25))
+    path = trial(licensed, today=utc_today() - timedelta(days=25))
     t0 = time.time()
     lic.evaluate(text_of(path), now=t0 - 20 * DAY)  # first run 20 days ago
     next((tmp_path / "lic-state").glob("trial-*.json")).unlink()
@@ -209,7 +214,7 @@ def test_ebpf_and_vault_encryption_are_feature_gated(licensed, tmp_path):
 
 
 def test_license_that_expires_mid_run_stops_new_agents_but_not_existing_ones(licensed, tmp_path):
-    path = licensed(expires=date.today().isoformat())
+    path = licensed(expires=utc_today().isoformat())
     assert lic.activate().valid
     expired = lic.evaluate(text_of(path), now=at(2))
     assert not expired.valid
@@ -384,7 +389,7 @@ def test_dashboard_shows_license_and_announces_expiry(licensed, tmp_path):
     pytest.importorskip("textual")
     from ui.app import CassandraApp
 
-    path = licensed(expires=date.today().isoformat())
+    path = licensed(expires=utc_today().isoformat())
     orch = SwarmOrchestrator(CassandraCore(), NullAuditor(), QuarantineVault(tmp_path / "v"))
 
     async def scenario():
