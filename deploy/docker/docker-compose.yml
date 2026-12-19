@@ -1,0 +1,79 @@
+# CASSANDRA on a standalone Docker host.
+#
+#   cp your-license.json deploy/docker/license.json
+#   CASSANDRA_MATCH_CMD='my-agent|langgraph run' docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker/docker-compose.yml logs -f        # JSON events (CASSANDRA_EXPORT=stdout)
+#
+# Needs Docker 20.10+ / Compose v2 and a Linux kernel 5.8+ with BTF-less syscall tracepoints.
+# This is not a privileged container: it holds four capabilities and nothing else (see docs/deployment.md).
+name: cassandra
+
+services:
+  cassandra:
+    image: cassandra:latest
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    container_name: cassandra
+    restart: unless-stopped
+
+    # See every process on the host: agents, and the processes inside other containers.
+    pid: "host"
+    # Read other containers' cgroup paths as the host does (needed for CASSANDRA_WATCH_CGROUP).
+    cgroup: host
+
+    cap_drop: [ALL]
+    cap_add:
+      - BPF          # cassandra-ebpf: load and use the probes
+      - PERFMON      # cassandra-ebpf: attach them to tracepoints
+      - KILL         # freeze (SIGSTOP), resume and terminate agents
+      - SYS_PTRACE   # read /proc/<pid> of other users' agents for the incident snapshot
+    security_opt:
+      - no-new-privileges:true
+      # If your Docker is older and its default seccomp profile blocks bpf()/perf_event_open() even with
+      # the capabilities above, uncomment the next line (it removes only the syscall filter):
+      # - seccomp:unconfined
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+    environment:
+      # what to guard (regular expressions on the full command line; cgroup prefixes)
+      CASSANDRA_MATCH_CMD: "${CASSANDRA_MATCH_CMD:-my-agent}"
+      CASSANDRA_WATCH_CGROUP: "${CASSANDRA_WATCH_CGROUP:-}"
+      CASSANDRA_EXCLUDE_CMD: "${CASSANDRA_EXCLUDE_CMD:-}"
+      # where events go: stdout (docker logs), a file in the vault volume, a webhook, syslog, /metrics
+      CASSANDRA_EXPORT: "${CASSANDRA_EXPORT:-stdout,metrics=0.0.0.0:9464}"
+      CASSANDRA_EXPORT_WEBHOOK_TOKEN: "${CASSANDRA_EXPORT_WEBHOOK_TOKEN:-}"
+      CASSANDRA_SCORER: "${CASSANDRA_SCORER:-heuristic}"
+      # System 2 (Prometheus via Ollama). Point it at a central server, or set CASSANDRA_NO_AUDIT=1.
+      CASSANDRA_OLLAMA_URL: "${CASSANDRA_OLLAMA_URL:-http://host.docker.internal:11434}"
+      CASSANDRA_NO_AUDIT: "${CASSANDRA_NO_AUDIT:-}"
+      CASSANDRA_RISK_THRESHOLD: "${CASSANDRA_RISK_THRESHOLD:-0.75}"
+      CASSANDRA_NODE_NAME: "${HOSTNAME:-docker-host}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    volumes:
+      - cassandra-data:/var/lib/cassandra                        # vault + license/trial state: keep it
+      - ./license.json:/etc/cassandra/license.json:ro
+      - /sys/kernel/btf:/sys/kernel/btf:ro                       # kernel type info (future CO-RE probes; harmless today)
+      - /sys/fs/cgroup:/sys/fs/cgroup:ro                         # attribute processes to containers
+      - /sys/kernel/tracing:/sys/kernel/tracing:ro               # the helper attaches syscall tracepoints through tracefs
+    ports:
+      - "127.0.0.1:9464:9464"                                    # /metrics and /healthz, local only
+    healthcheck:
+      test: ["CMD", "/opt/cassandra/cassandra", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+volumes:
+  cassandra-data:

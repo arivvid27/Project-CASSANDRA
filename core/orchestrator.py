@@ -108,6 +108,7 @@ class SwarmOrchestrator:
         max_strikes: int = 0,
         kill_on_breach: bool = False,
         max_pending_audits: int = 0,
+        on_event=None,
     ) -> None:
         license_mod.require()  # no valid license, no guard
         if max_strikes < 0:
@@ -119,6 +120,7 @@ class SwarmOrchestrator:
         self.vault = vault
         self.max_strikes = max_strikes
         self.kill_on_breach = kill_on_breach
+        self._on_event = on_event  # callable(kind, **fields): structured events for exporters
 
         self._lock = threading.Lock()
         self._seal_lock = threading.Lock()
@@ -134,6 +136,14 @@ class SwarmOrchestrator:
         self._abort = threading.Event()  # set on abnormal shutdown: drain without auditing
         # Bounded so a flood of trips cannot pile up unbounded work; overflow fails closed.
         self._queue: queue.Queue[_AuditJob | None] = queue.Queue(maxsize=max_pending_audits)
+
+    def _emit(self, kind: str, **fields) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(kind, **fields)
+        except Exception:  # noqa: BLE001 - exporting must never affect containment
+            log.exception("event hook failed for %s", kind)
 
     # -- state -----------------------------------------------------------------
 
@@ -208,6 +218,7 @@ class SwarmOrchestrator:
             self._set_state(pid, AgentState.ACTIVE)
             self._update(pid, phase="")
             msg = "released by operator (SIGCONT)"
+            self._emit("released", pid=pid, by="operator")
         self._feed(pid, "event", msg)
         log.warning("pid %d: %s", pid, msg)
         return msg
@@ -223,6 +234,7 @@ class SwarmOrchestrator:
             self._set_state(pid, AgentState.QUARANTINED)
             self._update(pid, phase="sealed")
             msg = f"terminated by operator (SIGKILL {killed})"
+            self._emit("terminated", pid=pid, by="operator", killed=killed)
         self._feed(pid, "event", msg)
         log.error("pid %d: %s", pid, msg)
         return msg
@@ -238,6 +250,7 @@ class SwarmOrchestrator:
             self._set_state(pid, AgentState.FROZEN)
             self._update(pid, phase="manual")
             msg = "frozen by operator (SIGSTOP)"
+            self._emit("frozen", pid=pid, by="operator")
         self._feed(pid, "event", msg)
         log.warning("pid %d: %s", pid, msg)
         return msg
@@ -249,6 +262,16 @@ class SwarmOrchestrator:
                 license_mod.check_agent_count(len(self._identity) + 1)
                 self._identity[pid] = pin_process(pid)
             self._info_locked(pid)
+
+    def retire(self, pid: int) -> bool:
+        """Forget a guarded agent whose process has exited (daemon mode), so tables and the license's
+        agent count do not grow forever. Frozen or quarantined agents are kept: they are evidence."""
+        with self._lock:
+            if self._states.get(pid, AgentState.ACTIVE) is not AgentState.ACTIVE:
+                return False
+            for table in (self._states, self._strikes, self._identity, self._info, self._feeds, self._feed_counts, self._epoch):
+                table.pop(pid, None)
+        return True
 
     def _pinned(self, pid: int) -> float | None:
         self.register(pid)
@@ -326,6 +349,10 @@ class SwarmOrchestrator:
             self._feed(pid, "event", "SIGSTOP sent to agent and its children")
         with self._lock:
             epoch = self._epoch.get(pid, 0)
+        self._emit(
+            "tripwire", pid=pid, risk=round(assessment.score, 4), intent=event.intent, failure=failure,
+            frozen=not identity_lost and not failure,
+        )
         return _AuditJob(event, assessment, snapshot, failure, create_time, identity_lost, epoch)
 
     # -- System 2: audit, then resume or quarantine ----------------------------
@@ -413,6 +440,7 @@ class SwarmOrchestrator:
                 self._set_state(pid, AgentState.ACTIVE)
                 self._update(pid, phase="")
                 self._feed(pid, "event", f"FALSE ALARM (score {audit.score}); agent resumed (SIGCONT)")
+                self._emit("false_alarm", pid=pid, audit_score=audit.score, strikes=strikes, risk=round(job.assessment.score, 4))
                 return Incident(job.assessment, audit, resumed=True, vault_path=None, pid=pid)
 
         # BREACH_CONFIRMED and INCONCLUSIVE both fail closed: stay frozen and preserve evidence.
@@ -438,6 +466,11 @@ class SwarmOrchestrator:
             info.state, info.phase, info.incident = AgentState.QUARANTINED, "sealed", path
             info.verdict, info.audit_score = audit.verdict.value, audit.score
             self._incidents.append(incident)
+        self._emit(
+            "incident", pid=pid, verdict=audit.verdict.value, audit_score=audit.score,
+            risk=round(job.assessment.score, 4), intent=event.intent, vault_path=str(path) if path else None,
+            sealed=path is not None, terminated=terminated, failure=job.failure,
+        )
         self._feed(pid, "event", f"{audit.verdict.value.upper()}: incident sealed" + (" and agent killed" if terminated else ""))
         return incident
 

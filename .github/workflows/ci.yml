@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev shellcheck
+      - run: python -m pip install -r requirements-dev.txt
+      - run: make -C ebpf
+      - name: Shell scripts
+        run: shellcheck -S warning scripts/*.sh deploy/systemd/*.sh
+      - run: python -m pytest -q -p no:cacheprovider

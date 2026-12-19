@@ -25,7 +25,9 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <linux/capability.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +37,51 @@ static volatile sig_atomic_t stop;
 static struct bpf_map *tracked_map, *cgroups_map, *stats_map;
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
+
+static void say(const char *type, const char *fmt, ...);
+
+#ifndef CAP_BPF
+#define CAP_BPF 39
+#endif
+#ifndef CAP_PERFMON
+#define CAP_PERFMON 38
+#endif
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_LOWER 3
+#endif
+
+/*
+ * Once the probes are attached the helper needs only CAP_BPF (map updates) and CAP_PERFMON.
+ * Everything else the service was granted (CAP_KILL, CAP_SYS_PTRACE: the supervisor's) or that a
+ * root user holds is dropped from every set, and the bounding set where we are allowed to, so a bug
+ * parsing events cannot be turned into anything else. Dropping never raises a privilege.
+ */
+static void drop_extra_caps(void)
+{
+	const unsigned long long keep = (1ULL << CAP_BPF) | (1ULL << CAP_PERFMON);
+	struct __user_cap_header_struct hdr = { _LINUX_CAPABILITY_VERSION_3, 0 };
+	struct __user_cap_data_struct data[2];
+
+	if (syscall(SYS_capget, &hdr, data))
+		return;
+	for (int cap = 0; cap < 64; cap++) {
+		if (keep >> cap & 1)
+			continue;
+		prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0);
+		prctl(PR_CAPBSET_DROP, cap, 0, 0, 0); /* EPERM without CAP_SETPCAP, EINVAL past the last cap */
+	}
+	for (int w = 0; w < 2; w++) {
+		unsigned mask = (unsigned)(keep >> (32 * w));
+		data[w].effective &= mask;
+		data[w].permitted &= mask;
+		data[w].inheritable &= mask;
+	}
+	hdr.version = _LINUX_CAPABILITY_VERSION_3;
+	hdr.pid = 0;
+	if (syscall(SYS_capset, &hdr, data))
+		say("warn", "could not drop extra capabilities: %s", strerror(errno));
+}
 
 static void json_str(FILE *f, const char *s, size_t max)
 {
@@ -399,6 +446,7 @@ int main(int argc, char **argv)
 		say("error", "cannot open ring buffer");
 		return 3;
 	}
+	drop_extra_caps();
 	printf("{\"type\":\"ready\",\"probes\":%d,\"pid\":%d}\n", attached, getpid());
 	if (check_only)
 		return 0;

@@ -48,6 +48,12 @@ tracepoint makes libbpf read `/sys/kernel/tracing/events/...`, and tracefs is ro
 (`drwx------`) on most systems. I verified this: with those two capabilities set the helper loads
 the programs (the verifier accepts them) and then fails to attach with `Permission denied`.
 
+**Services.** The systemd unit, the Docker image and the Kubernetes DaemonSet instead grant the
+helper `CAP_BPF` + `CAP_PERFMON` directly (plus `CAP_DAC_READ_SEARCH` where tracefs is root-only,
+see [deployment.md](deployment.md#tracefs-one-extra-capability-on-many-hosts)), with no `sudo`. The helper
+drops everything but those two once its probes are attached, and the supervisor drops them after
+starting it. The rest of this section is the single-user, `sudo` route.
+
 Only the small C helper is privileged. The Python side runs as you, starts the helper through
 `sudo -n`, and talks to it over a pipe. To allow exactly that and nothing else:
 

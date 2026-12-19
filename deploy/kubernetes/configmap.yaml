@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-config
+  namespace: cassandra-system
+  labels:
+    app.kubernetes.io/name: cassandra
+data:
+  # What to guard: regular expressions on the full command line as seen from the node (hostPID), so
+  # processes inside any pod match. One expression per line.
+  CASSANDRA_MATCH_CMD: |
+    my-agent
+    langgraph run
+  CASSANDRA_EXCLUDE_CMD: ""
+  # Events: stdout (kubectl logs / your log shipper), a Prometheus scrape endpoint on :9464, and optionally a
+  # webhook (add CASSANDRA_EXPORT_WEBHOOK_TOKEN to the cassandra-secrets Secret) or syslog.
+  CASSANDRA_EXPORT: "stdout,metrics=0.0.0.0:9464"
+  CASSANDRA_SCORER: "heuristic"
+  # System 2 auditor. Point every node at one central Ollama (it must have the prometheus-7b-v2.0 model), or
+  # set CASSANDRA_NO_AUDIT: "1" to seal every trip unaudited.
+  CASSANDRA_OLLAMA_URL: "http://ollama.ml-platform.svc.cluster.local:11434"
+  CASSANDRA_RISK_THRESHOLD: "0.75"

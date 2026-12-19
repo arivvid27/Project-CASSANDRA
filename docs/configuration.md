@@ -14,6 +14,15 @@ CASSANDRA is configured through `CASSANDRA_*` environment variables and command-
 | `CASSANDRA_VAULT_DIR` | path | `quarantine_vault` | Directory where incident bundles are created. Relative paths resolve against the working directory. |
 | `CASSANDRA_AUDIT_TIMEOUT` | seconds | `180` | How long to wait for the auditor. On timeout the verdict is `inconclusive`. |
 | `CASSANDRA_BREACH_SCORE` | int 1–5 | `4` | Prometheus score at or above which a breach is confirmed. |
+| `CASSANDRA_SCORER` | `laya`/`heuristic` | `laya` | Same as `--scorer` (the release tarball does not bundle Laya, so services set `heuristic`). |
+| `CASSANDRA_NO_AUDIT`, `CASSANDRA_REQUIRE_ENCRYPTION`, `CASSANDRA_EBPF`, `CASSANDRA_EBPF_OPTIONAL` | bool | off | Same as `--no-audit`, `--require-encryption`, `--ebpf`, `--ebpf-optional`. |
+| `CASSANDRA_EBPF_LOADER`, `CASSANDRA_EBPF_NO_SUDO` | path / `1` | | Path of the kernel helper; `1` never wraps it in `sudo` (set by the service, which grants the capabilities itself). |
+| `CASSANDRA_MATCH_CMD`, `CASSANDRA_EXCLUDE_CMD` | regexes, one per line | | Daemon mode matchers (`--match-cmd`, `--exclude-cmd`). |
+| `CASSANDRA_WATCH_CGROUP` | prefixes, space/comma separated | | Daemon mode (`--watch-cgroup`). |
+| `CASSANDRA_EXPORT` | sinks, comma separated | | Event sinks (`--export`): `stdout`, `file=PATH`, `syslog[=TARGET]`, `webhook=URL`, `metrics=HOST:PORT`. |
+| `CASSANDRA_EXPORT_WEBHOOK_TOKEN`, `CASSANDRA_EXPORT_WEBHOOK_SECRET` | string | | Bearer token and HMAC secret for the webhook sink. |
+| `CASSANDRA_NODE_NAME` | string | hostname | The `host` field of exported events (Kubernetes sets the node name). |
+| `CASSANDRA_LICENSE` | path | `~/.config/cassandra/license.json` | License file; see [licensing.md](licensing.md). |
 
 An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueError` at startup rather than silently falling back to the default.
 
@@ -28,6 +37,13 @@ An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueErr
 | `--threshold FLOAT` | no | Overrides `CASSANDRA_RISK_THRESHOLD`. |
 | `--scorer {laya,heuristic}` | no | `laya` (default) is not implemented yet and exits `2`. `heuristic` uses the rule-based scorer. |
 | `--verify INCIDENT_DIR` | no | Verify a sealed incident and exit. |
+| `--auto-discover` (`--watch`) | no | Daemon mode: find agents with `--match-cmd` / `--watch-cgroup` instead of `--pid`. Needs `--ebpf` or `--agent-log-template`; headless; runs until `SIGTERM`. |
+| `--match-cmd REGEX`, `--exclude-cmd REGEX`, `--watch-cgroup PREFIX` | with `--auto-discover` | What to guard and what never to (all repeatable). |
+| `--scan-interval S`, `--agent-log-template PATH` | no | Daemon mode scan period (2 s) and an optional per-agent log (`{pid}` placeholder). |
+| `--export SINK` | no | Emit JSON events to `stdout`, `file=PATH`, `syslog[=TARGET]`, `webhook=URL` or `metrics=HOST:PORT` (repeatable). |
+| `--healthcheck [HOST:PORT]` | no | Probe a running daemon's `/healthz` and exit `0`/`1`. Needs no license. |
+
+The daemon flags and events are described in [deployment.md](deployment.md).
 
 ## Exit codes
 
@@ -36,6 +52,7 @@ An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueErr
 | `0` | The telemetry stream ended and no incident was left unresolved, or `--verify` found every file intact. |
 | `1` | An incident was quarantined and the agent is still frozen, or `--verify` found modified or missing files. |
 | `2` | Setup error: Laya model unavailable, or `--verify` target has no manifest. Bad flags exit `2` via argparse. |
+| `4` | No valid license, or the license lacks a feature. |
 
 ## Tuning
 

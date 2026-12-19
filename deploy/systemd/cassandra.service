@@ -1,0 +1,68 @@
+# CASSANDRA: guards AI agents running on this host (freeze -> audit -> resume or seal evidence).
+#
+# Privilege split (see docs/deployment.md):
+#   cassandra-ebpf (kernel probes)  CAP_BPF + CAP_PERFMON      - it drops everything else once attached
+#   cassandra (supervisor)          CAP_KILL + CAP_SYS_PTRACE  - it drops BPF/PERFMON after starting the helper
+# The unit grants all four; each process then keeps only its own pair. Nothing runs as root.
+[Unit]
+Description=CASSANDRA agent containment daemon
+Documentation=file:///opt/cassandra/share/docs/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=cassandra
+Group=cassandra
+EnvironmentFile=-/etc/cassandra/cassandra.env
+Environment=CASSANDRA_VAULT_DIR=/var/lib/cassandra/vault
+Environment=CASSANDRA_LICENSE=/etc/cassandra/license.json
+Environment=CASSANDRA_EBPF_NO_SUDO=1
+Environment=HOME=/var/lib/cassandra
+Environment=XDG_STATE_HOME=/var/lib/cassandra/state
+ExecStart=/opt/cassandra/cassandra --auto-discover --ebpf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+WatchdogSec=60
+TimeoutStopSec=30
+# Frozen agents stay frozen if the daemon stops: stopping CASSANDRA never resumes anything.
+KillMode=mixed
+
+# --- privileges ------------------------------------------------------------------------------
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_KILL CAP_SYS_PTRACE
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_KILL CAP_SYS_PTRACE
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+# --- filesystem ------------------------------------------------------------------------------
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+# /var/lib/cassandra holds the quarantine vault and the trial/license state; logs go to the journal.
+StateDirectory=cassandra
+StateDirectoryMode=0700
+ReadWritePaths=-/var/lib/cassandra/vault -/var/lib/cassandra/state
+ConfigurationDirectory=cassandra
+
+# --- kernel and system -----------------------------------------------------------------------
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+# The daemon must see every process on the host (to discover and freeze agents): do not set
+# PrivateUsers=, PrivatePIDs= or ProtectProc=invisible. MemoryDenyWriteExecute= is left off because
+# the Python/ctypes runtime and the Laya model need executable memory.
+
+[Install]
+WantedBy=multi-user.target

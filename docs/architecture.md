@@ -111,3 +111,14 @@ Argument parsing and wiring. Also hosts `--verify`.
 ## Kernel telemetry
 
 With `--ebpf`, `telemetry/ebpf.py` runs the privileged `ebpf/cassandra-ebpf` helper and turns its kernel events into extra telemetry windows for System 1: kernel-only windows, and agent-log windows with recent kernel lines attached. See [ebpf.md](ebpf.md) for the data flow, event format and limits.
+
+
+## Daemon mode
+
+`--auto-discover` replaces the fixed PID list with `core/discovery.py`, a scanner that finds new
+agents by command line or cgroup and reports the ones that have exited. `main.py` registers each with
+the orchestrator and the kernel helper as it appears and retires it when it goes
+(`SwarmOrchestrator.retire`). `core/export.py` fans the orchestrator's structured events out to
+stdout, file, syslog, webhook and a Prometheus endpoint, one queue and thread per sink, so a slow
+sink never delays a freeze. `core/privs.py` and the helper's `drop_extra_caps` implement the capability
+split. See [deployment.md](deployment.md).

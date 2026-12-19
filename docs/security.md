@@ -102,3 +102,19 @@ The offline license check is a commercial control, not a security boundary: it r
 `cassandra --agent 1234=/logs/a.log --agent 5678=/logs/b.log` guards multiple agents in one process. System 1 scores and freezes each rogue agent immediately on the sniffer side; one judge worker then audits frozen agents in FIFO order, so a slow audit of one agent never delays freezing another. Strikes are tracked per agent. A telemetry source that fails mid-run trips the gate for its agent rather than leaving it unwatched. The run ends when every guarded agent is quarantined (or on Ctrl-C). `--intent` and `--workspace` apply to all agents. A flagged agent stays frozen while it waits in the audit queue; an agent that cannot be frozen, or whose scorer or auditor fails, is sealed as `inconclusive` immediately.
 
 **Swarm safeguards.** Each guarded agent's identity (PID plus process create time) is pinned when CASSANDRA starts; a PID that has since been recycled is never frozen, resumed or killed, and the trip is sealed as `inconclusive`. `CASSANDRA_MAX_PENDING_AUDITS` (default 64, 0 = unbounded) bounds the audit queue: overflow agents are frozen and sealed unaudited rather than stalling System 1. On Ctrl-C, queued agents are sealed without waiting on the auditor and stay frozen. Use `--agent-intent PID=TEXT` and `--agent-workspace PID=DIR` to override the global values per agent.
+
+
+## Deployed as a daemon
+
+- Capabilities, not root: `CAP_BPF` + `CAP_PERFMON` on the kernel helper, `CAP_KILL` + `CAP_SYS_PTRACE` on
+  the supervisor, each process dropping the other pair ([deployment.md](deployment.md#the-privilege-split)).
+  `CAP_SYS_PTRACE` is powerful (it reads other processes' memory maps and environment); that is what the
+  incident snapshot needs, and it is the reason the unit runs as a dedicated user with a bounding set of exactly
+  four capabilities.
+- The helper binary is `root:cassandra 0750` so an ordinary local user cannot use its file capabilities to load
+  BPF programs. Do not widen that.
+- Anything that can write `/opt/cassandra` or `/etc/cassandra/cassandra.env` controls the daemon: keep them
+  root-owned (the installer does).
+- Exported events carry structured facts only. The webhook sink should use HTTPS; `CASSANDRA_EXPORT_WEBHOOK_SECRET`
+  signs the body so the receiver can authenticate it.
+- The link to the auditor carries agent telemetry and Ollama has no authentication: keep it on a private network.

@@ -34,6 +34,8 @@ Everything runs offline and without a GPU:
 | `tests/test_heuristics.py` | Each rule trips alone, benign commands do not, weak signals accumulate |
 | `tests/test_cli.py` | `--verify`, flag validation, and a full CLI run that freezes a real process and seals an incident |
 | `tests/test_license.py`, `tests/test_license_stress.py` | The license engine: scenario matrix, tamper fuzzing, trial records, concurrency, and the real CLI in a sandbox |
+| `tests/test_discovery.py`, `tests/test_export.py`, `tests/test_privs.py`, `tests/test_daemon.py` | Daemon mode: agent discovery, every export sink, capability dropping (in a user namespace), and a full discover -> freeze -> seal -> export -> `SIGTERM` run |
+| `tests/test_deploy.py` | The systemd unit, compose file, Dockerfile, DaemonSet and release workflow keep the four-capability split and their hardening; `systemd-analyze verify` |
 | `tests/test_ebpf.py`, `tests/test_ebpf_matrix.py` | eBPF rendering and fail-closed paths (unprivileged); every probe against the real kernel (root) |
 
 The full walkthrough, with by-hand commands, is in [testing.md](testing.md).
@@ -116,6 +118,11 @@ Not committed, but the gaps visible from the code and [security notes](security.
 ## eBPF
 
 `make -C ebpf` builds the probes and the helper (`ebpf/build/`, git-ignored). `tests/test_ebpf.py` runs everything unprivileged with a fake helper; its real-kernel test is skipped unless the helper is built and runnable as root or via `sudo -n`. To run it as root: `sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf.py`. See [ebpf.md](ebpf.md).
+
+## Packaging
+
+`scripts/build_release.sh` builds the tarball; `deploy/` holds the systemd, Docker and Kubernetes
+targets and `.github/workflows/` the CI and release pipelines. See [deployment.md](deployment.md).
 
 ## Licensing
 

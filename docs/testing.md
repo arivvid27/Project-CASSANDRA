@@ -172,3 +172,33 @@ Every way eBPF is used, and how to see each:
 Kubernetes (cgroup tracking is tested on a plain host only), non-x86_64/aarch64 syscall numbers in the
 workload (those steps are omitted), kernels other than 6.18 WSL2, and everything listed under
 "Not seen" in [ebpf.md](ebpf.md).
+
+
+## 3. Daemon mode and deployment
+
+```bash
+.venv/bin/python -m pytest tests/test_discovery.py tests/test_export.py tests/test_privs.py tests/test_daemon.py tests/test_deploy.py -v
+```
+
+| Test file | What it proves |
+|---|---|
+| `test_discovery.py` | matching by command and cgroup, one agent per cgroup (the oldest process), children not double-guarded, exclusions, self/helper/kernel threads/pid 1 skipped, recycled PIDs, a real detached process found and reported gone |
+| `test_export.py` | fan-out to several sinks in order, log rotation and `SIGHUP`, a dead webhook not delaying the others, drop-oldest accounting, webhook auth + HMAC + retry, syslog over UDP and unix, `/metrics` and `/healthz` |
+| `test_privs.py` | `CAP_BPF`/`CAP_PERFMON` removed from the supervisor (and from threads started later) while `CAP_KILL`/`CAP_SYS_PTRACE` stay, checked in a user namespace so no root is needed |
+| `test_daemon.py` | a real process is discovered, a fake kernel helper trips it, it is `SIGSTOP`ped, the incident is sealed and exported, `SIGTERM` exits `0`; an exiting agent is reported and retired; the license's agent cap yields `agent_unguarded`; env-var configuration; flag validation |
+| `test_deploy.py` | systemd unit, compose, Dockerfile, DaemonSet and release workflow keep the four capabilities, no privileged container, read-only mounts, hardening flags, the same command line everywhere; `systemd-analyze verify`; scripts parse |
+
+By hand, on a staging host (needs root):
+
+```bash
+scripts/build_release.sh && tar -xzf dist/cassandra-*.tar.gz && cd cassandra-*/ && sudo ./install.sh --enable --start
+systemctl status cassandra                                   # active (running); journalctl -u cassandra shows daemon_start
+grep -E 'CapEff' /proc/$(pidof cassandra)/status /proc/$(pidof cassandra-ebpf)/status
+sleep 1000 --my-agent-test &                                 # with CASSANDRA_MATCH_CMD=my-agent-test: look for agent_guarded
+curl -s localhost:9464/metrics | grep cassandra_agents_guarded
+python3 tests/ebpf_workload.py --dir /tmp/cwl --delay 5      # run it with a matching command line: tripwire, incident
+```
+
+Docker and Kubernetes: `docker compose ... up`, then the same `logs`/`metrics` checks;
+`kubectl apply -k deploy/kubernetes`, `kubectl logs ds/cassandra`, and run a process matching
+`CASSANDRA_MATCH_CMD` in any pod on that node.

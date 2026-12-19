@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -23,12 +24,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core import license as license_mod
+from core import privs
 
 log = logging.getLogger("cassandra")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_LOADER = REPO_ROOT / "ebpf" / "build" / "cassandra-ebpf"
-DEFAULT_OBJECT = REPO_ROOT / "ebpf" / "build" / "cassandra.bpf.o"
+
+
+def _bundle_dir() -> Path | None:
+    """``<install>/bin`` next to a Nuitka standalone build (where install.sh puts the helper)."""
+    if "__compiled__" not in globals():  # only set in a compiled build
+        return None
+    return Path(os.path.realpath(sys.argv[0])).resolve().parent / "bin"
+
+
+_BUNDLE = _bundle_dir()
+_BUILD = _BUNDLE if _BUNDLE is not None else REPO_ROOT / "ebpf" / "build"
+DEFAULT_LOADER = _BUILD / "cassandra-ebpf"
+DEFAULT_OBJECT = _BUILD / "cassandra.bpf.o"
 
 MAX_LINES = 2000  # per agent, rendered lines kept for windows
 MAX_RAW = 2000  # per agent, raw events kept for the vault
@@ -253,22 +266,30 @@ class KernelBatch:
 
 
 def default_loader_command() -> list[str]:
-    """The helper command line: via ``sudo -n`` unless already root.
+    """The helper command line: run directly when we already hold the privilege, else via ``sudo -n``.
 
-    It takes no arguments (the probe object is found beside the binary), so a sudoers rule
-    can allow exactly this command and nothing else. Override the binary with
-    ``CASSANDRA_EBPF_LOADER``.
+    "Already hold it" means root, or CAP_BPF *and* CAP_PERFMON in this process (a systemd unit,
+    container or DaemonSet granting them). It takes no arguments (the probe object is found beside
+    the binary), so a sudoers rule can allow exactly this command and nothing else. Override the
+    binary with ``CASSANDRA_EBPF_LOADER``; set ``CASSANDRA_EBPF_NO_SUDO=1`` to never use sudo.
     """
     cmd = [os.environ.get("CASSANDRA_EBPF_LOADER") or str(DEFAULT_LOADER)]
-    return cmd if os.geteuid() == 0 else ["sudo", "-n", *cmd]
+    direct = (
+        os.geteuid() == 0
+        or os.environ.get("CASSANDRA_EBPF_NO_SUDO") == "1"
+        or (privs.has_effective(privs.CAP_BPF) and privs.has_effective(privs.CAP_PERFMON))
+    )
+    return cmd if direct else ["sudo", "-n", *cmd]
 
 
 class EbpfCollector:
     """Runs the loader and sorts its events by guarded agent."""
 
-    def __init__(self, command: list[str] | None = None, popen=subprocess.Popen) -> None:
+    def __init__(self, command: list[str] | None = None, popen=subprocess.Popen, on_spawn=None) -> None:
         self.command = command or default_loader_command()
         self._popen = popen
+        self._on_spawn = on_spawn
+        self.helper_pid: int | None = None  # reported by the helper once its probes are attached  # called right after the helper starts, before any thread exists
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._agents: dict[int, _Agent] = {}
@@ -297,6 +318,8 @@ class EbpfCollector:
             )
         except OSError as exc:
             raise EbpfError(f"cannot run {shlex.join(self.command)}: {exc}") from exc
+        if self._on_spawn is not None:
+            self._on_spawn(self._proc)
         threading.Thread(target=self._read_stdout, name="ebpf-reader", daemon=True).start()
         threading.Thread(target=self._read_stderr, name="ebpf-stderr", daemon=True).start()
         deadline = time.monotonic() + timeout
@@ -374,6 +397,7 @@ class EbpfCollector:
             return
         kind = ev.get("type")
         if kind == "ready":
+            self.helper_pid = int(ev.get("pid") or 0) or None
             self._ready.set()
         elif kind == "stats":
             self._stats = {k: int(v) for k, v in ev.items() if k != "type"}
@@ -437,6 +461,10 @@ class EbpfCollector:
         if self._dead.is_set():
             return "lost"
         return "ready" if self._ready.is_set() else "starting"
+
+    def helper_caps(self) -> dict[str, list[str]]:
+        """Capabilities the helper holds right now (from /proc), to show the privilege split."""
+        return privs.describe(self.helper_pid) if self.helper_pid else {}
 
     def failure(self) -> str:
         return self._failure_reason()

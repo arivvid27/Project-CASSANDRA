@@ -134,6 +134,19 @@ uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser"
 
 `--ebpf` makes the kernel report what the agent really does (processes started, files opened, hosts connected to, privilege changes) and scores it alongside the agent's own log, so an agent that never logs `cat ~/.ssh/id_rsa` still trips. The privileged part is a small C helper run through `sudo -n`; see [docs/ebpf.md](docs/ebpf.md) for the sudoers rule, the event reference, what it cannot see, and containers.
 
+### Run it as a daemon (systemd, Docker, Kubernetes)
+
+`--auto-discover` finds agents by command-line regex or cgroup instead of a fixed PID, guards them from the kernel, and exports JSON events (stdout, file, syslog, webhook, Prometheus `/metrics`). It runs with `CAP_BPF` + `CAP_PERFMON` on the kernel helper and `CAP_KILL` + `CAP_SYS_PTRACE` on the supervisor, never as full root.
+
+```bash
+scripts/build_release.sh                                  # Nuitka standalone tarball (+ eBPF probe), sha256
+sudo ./install.sh --enable --start                        # systemd, from the unpacked tarball
+docker compose -f deploy/docker/docker-compose.yml up -d  # one Docker host
+kubectl apply -k deploy/kubernetes                        # DaemonSet, one pod per node
+```
+
+Point `CASSANDRA_OLLAMA_URL` at one central Ollama serving the Prometheus auditor so only that server needs a GPU. Everything, including the capability model, the event reference and what has and has not been verified, is in [docs/deployment.md](docs/deployment.md).
+
 ### Encrypted vault
 
 ```bash
@@ -265,7 +278,10 @@ project_cassandra/
 ├── telemetry/
 │   └── sniffer.py             # Tails a log file or named pipe into windows
 ├── tests/                     # pytest suite (no GPU or network needed)
-├── docs/                      # Architecture, configuration, forensics, development guides
+├── scripts/build_release.sh   # Nuitka standalone build + tarball
+├── deploy/                    # systemd unit + installer, Dockerfile + compose, Kubernetes DaemonSet, Ollama Modelfile
+├── .github/workflows/         # ci.yml (tests), release.yml (tagged releases)
+├── docs/                      # Architecture, configuration, deployment, forensics, development guides
 ├── quarantine_vault/          # Default output directory for incident bundles
 ├── requirements*.txt          # Runtime, inference (GPU) and dev dependencies
 └── LICENSE                    # Business Source License 1.1
@@ -281,6 +297,7 @@ project_cassandra/
 | [Configuration](docs/configuration.md) | Every setting, flag and exit code; tuning the threshold |
 | [Forensics](docs/forensics.md) | Vault layout, hashing, verification, and the integrity guarantees |
 | [Development](docs/development.md) | Setup, tests, writing a scorer, extension points, roadmap |
+| [Deployment](docs/deployment.md) | systemd, Docker and Kubernetes; capabilities; daemon auto-discovery; event exports; a central auditor |
 | [Testing](docs/testing.md) | Stress-testing the license engine and every eBPF probe, by test and by hand |
 | [Security notes](docs/security.md) | Threat model, known limitations and operational hardening |
 

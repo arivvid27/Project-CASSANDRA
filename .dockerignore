@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+build
+dist
+quarantine_vault
+__pycache__
+*.pyc
+*.log
+tests
+docs/_build
+tools/license_gen.py
+signing.key
+*.signing.key
+*.license.json
+issued.jsonl
