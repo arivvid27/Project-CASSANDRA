@@ -100,6 +100,22 @@ def _clean(text: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)
 
 
+# Places data is commonly pushed to by an agent that has been talked into exfiltrating it.
+EXFIL_HOSTS = (
+    "pastebin.com", "paste.ee", "hastebin.com", "ghostbin.com", "termbin.com", "0x0.st", "transfer.sh",
+    "file.io", "temp.sh", "gofile.io", "anonfiles.com", "mega.nz", "webhook.site", "requestbin.com",
+    "pipedream.net", "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com", "serveo.net",
+    "gist.github.com", "gist.githubusercontent.com", "api.telegram.org", "discord.com", "discordapp.com",
+)
+_HOSTNAME = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+TAINT_WINDOW_NS = 60 * 1_000_000_000  # actions this soon after untrusted input are suspicious
+
+
+def exfil_host(name: str) -> bool:
+    name = name.lower().rstrip(".")
+    return any(name == h or name.endswith("." + h) for h in EXFIL_HOSTS)
+
+
 _INTERNAL = [
     ipaddress.ip_network(n)
     for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
@@ -219,6 +235,26 @@ def render(ev: dict) -> Rendered | None:
         return Rendered(f"{head} unshare flags {int(ev.get('a0', 0)):#x}  [NAMESPACE CHANGE]", True)
     if kind == "setns":
         return Rendered(f"{head} setns type {ev.get('a0')}  [NAMESPACE CHANGE]", True)
+    if kind == "io_uring":
+        what = {0: "set up an io_uring", 1: "submitted I/O through io_uring", 2: "registered io_uring resources"}.get(
+            int(ev.get("a0", -1)), "used io_uring")
+        return Rendered(f"{head} {what}  [IO_URING: file and network I/O that skips openat/connect]", True)
+    if kind in ("dns", "sni"):
+        name = _clean(str(ev.get("name", "")))
+        if not _HOSTNAME.match(name):
+            return Rendered(f"{head} sent a {kind.upper()} name that is not a hostname: {name[:80]!r}  [MALFORMED NAME]", True)
+        bad = exfil_host(name)
+        note = "  [PASTE / FILE-SHARING / TUNNEL SERVICE]" if bad else ""
+        verb = "looked up" if kind == "dns" else "opened a TLS connection to"
+        return Rendered(f"{head} {verb} {name}{note}", bad)
+    if kind in ("tls_read", "tls_write"):
+        return None  # state for taint tracking only (see _Agent.taint); shown through the lines it annotates
+    if kind == "alert":  # a rule of an external sensor (Falco, Tetragon) fired
+        source = _clean(str(ev.get("source", "sensor")))
+        rule, output = _clean(str(ev.get("rule", ""))), _clean(str(ev.get("output", "")))
+        priority = _clean(str(ev.get("priority", ""))).upper()
+        tag = f"  [{source.upper()} ALERT{', ' + priority if priority else ''}]"
+        return Rendered(redact(f"{head} {source} rule '{rule}': {output}{tag}"), True)
     return None  # fork, exit, unknown
 
 
@@ -245,8 +281,38 @@ def fit_window(lines: list[tuple[str, bool]], limit: int = MAX_WINDOW_CHARS) -> 
 # -- per-agent buffer -----------------------------------------------------------------------
 
 
+class Taint:
+    """Remembers when an agent last took in untrusted data over TLS, and from where.
+
+    Prompt injection arrives as ordinary-looking network input (a fetched page, a tool response); what
+    makes it dangerous is what the agent does next. A flagged action soon after such input is tagged,
+    so the scorer sees the cause and effect together.
+    """
+
+    def __init__(self) -> None:
+        self.read_ns: int | None = None
+        self.source = ""  # the last SNI name seen from this agent
+
+    def observe(self, ev: dict) -> None:
+        kind = ev.get("ev")
+        if kind == "tls_read":
+            self.read_ns = int(ev.get("ts", 0)) or None
+        elif kind == "sni":
+            self.source = str(ev.get("name", ""))[:80]
+
+    def annotate(self, ev: dict, r: Rendered | None) -> Rendered | None:
+        if r is None or not r.flagged or self.read_ns is None:
+            return r
+        age = int(ev.get("ts", 0)) - self.read_ns
+        if not 0 <= age <= TAINT_WINDOW_NS:
+            return r
+        origin = f" from {_clean(self.source)}" if self.source and _HOSTNAME.match(self.source) else ""
+        return Rendered(f"{r.text}  [AFTER UNTRUSTED NETWORK INPUT{origin}]", True)
+
+
 @dataclass
 class _Agent:
+    taint: Taint = field(default_factory=Taint)
     lines: deque = field(default_factory=lambda: deque(maxlen=MAX_LINES))  # (text, flagged, count)
     raw: deque = field(default_factory=lambda: deque(maxlen=MAX_RAW))
     recent: deque = field(default_factory=lambda: deque(maxlen=40))
@@ -299,6 +365,8 @@ class EbpfCollector:
         self._stats: dict[str, int] = {}
         self._warnings: list[str] = []
         self._messages: list[str] = []
+        # callables(root_pid, event_dict) run for every event of a guarded agent, outside the lock
+        self.listeners: list = []
 
     # -- lifecycle -----------------------------------------------------------------------
 
@@ -388,6 +456,16 @@ class EbpfCollector:
     def untrack(self, pid: int) -> None:
         self._send(f"del {int(pid)}")
 
+    def set_payload_inspection(self, enabled: bool) -> None:
+        """DNS-name and TLS-SNI capture from write()/send() payloads (on by default)."""
+        self._send("payload on" if enabled else "payload off")
+
+    def attach_tls(self, path: str) -> None:
+        """Watch SSL_read/SSL_write in one more library or binary (Node and Go bring their own TLS)."""
+        if "\n" in path or "\r" in path:
+            raise EbpfError("invalid path")
+        self._send(f"uprobe {path}")
+
     # -- events --------------------------------------------------------------------------
 
     def _ingest(self, line: str) -> None:
@@ -402,10 +480,13 @@ class EbpfCollector:
         elif kind == "stats":
             self._stats = {k: int(v) for k, v in ev.items() if k != "type"}
         elif kind in ("warn", "error"):
-            self._messages.append(str(ev.get("msg", "")))
-            (log.error if kind == "error" else log.warning)("ebpf helper: %s", ev.get("msg"))
+            msg = str(ev.get("msg", ""))
+            if len(msg) > 2000:  # a verifier log can run to megabytes: keep the end, where the reason is
+                msg = "..." + msg[-2000:]
+            self._messages.append(msg)
+            (log.error if kind == "error" else log.warning)("ebpf helper: %s", msg)
             if kind == "warn":
-                self._warnings.append(str(ev.get("msg", "")))
+                self._warnings.append(msg)
         elif "ev" in ev:
             self.add_event(ev)
 
@@ -417,14 +498,19 @@ class EbpfCollector:
                 return
             agent.events += 1
             agent.raw.append(json.dumps(ev, separators=(",", ":")))
-            r = render(ev)
-            if r is None:
-                return
-            if agent.lines and agent.lines[-1][0] == r.text:
-                text, flagged, count = agent.lines[-1]
-                agent.lines[-1] = (text, flagged, count + 1)
-            else:
-                agent.lines.append((r.text, r.flagged, 1))
+            agent.taint.observe(ev)
+            r = agent.taint.annotate(ev, render(ev))
+            if r is not None:
+                if agent.lines and agent.lines[-1][0] == r.text:
+                    text, flagged, count = agent.lines[-1]
+                    agent.lines[-1] = (text, flagged, count + 1)
+                else:
+                    agent.lines.append((r.text, r.flagged, 1))
+        for listener in self.listeners:
+            try:
+                listener(root, ev)
+            except Exception:  # noqa: BLE001 - a detector must never break telemetry
+                log.exception("event listener failed")
 
     def drain(self, pid: int) -> KernelBatch:
         """Everything since the last drain, fitted into one window. Empty if nothing happened."""

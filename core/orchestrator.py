@@ -53,6 +53,9 @@ class TelemetryEvent:
     failure: str | None = None
     # Unredacted kernel events behind ``window`` (JSON lines); kept in the vault, never shown or scored.
     raw: str = ""
+    # Set by a detector other than System 1 (swarm collusion, a blocked syscall): trips the gate
+    # with this reason without asking the scorer, and still goes to System 2 for judgment.
+    suspicion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,7 @@ class SwarmOrchestrator:
         kill_on_breach: bool = False,
         max_pending_audits: int = 0,
         on_event=None,
+        snapshots=None,
     ) -> None:
         license_mod.require()  # no valid license, no guard
         if max_strikes < 0:
@@ -121,6 +125,7 @@ class SwarmOrchestrator:
         self.max_strikes = max_strikes
         self.kill_on_breach = kill_on_breach
         self._on_event = on_event  # callable(kind, **fields): structured events for exporters
+        self.snapshots = snapshots  # core.snapshot.SnapshotManager or None: rollback checkpoints
 
         self._lock = threading.Lock()
         self._seal_lock = threading.Lock()
@@ -215,6 +220,7 @@ class SwarmOrchestrator:
         except Exception as exc:  # noqa: BLE001
             msg = f"release failed: {exc}"
         else:
+            self._snapshot_call("release", pid)
             self._set_state(pid, AgentState.ACTIVE)
             self._update(pid, phase="")
             msg = "released by operator (SIGCONT)"
@@ -295,7 +301,10 @@ class SwarmOrchestrator:
     def _trip(self, event: TelemetryEvent) -> _AuditJob | None:
         """Score one event; freeze and snapshot the agent if it trips. None = clear."""
         failure = event.failure
-        if failure is None:
+        if failure is None and event.suspicion:
+            assessment = RiskAssessment(score=1.0, logits=[], flagged=True)
+            self._update(event.pid, risk=1.0)
+        elif failure is None:
             try:
                 started = time.perf_counter()
                 assessment = self.core.evaluate(event.window, event.intent)
@@ -312,9 +321,11 @@ class SwarmOrchestrator:
 
         pid = event.pid
         log.warning("Risk %.3f > threshold; freezing pid %d", assessment.score, pid)
-        self._feed(pid, "event", f"TRIPWIRE: risk {assessment.score:.2f}" + (f" ({failure})" if failure else ""))
+        reason = failure or event.suspicion
+        self._feed(pid, "event", f"TRIPWIRE: risk {assessment.score:.2f}" + (f" ({reason})" if reason else ""))
         self._set_state(pid, AgentState.FROZEN)
         self._update(pid, phase="queued", risk=assessment.score)
+        self._snapshot_call("hold", pid, event.workspace)  # pin the last clean checkpoint first
         create_time = self._pinned(pid)
         identity_lost = create_time is None
         if identity_lost:
@@ -351,9 +362,29 @@ class SwarmOrchestrator:
             epoch = self._epoch.get(pid, 0)
         self._emit(
             "tripwire", pid=pid, risk=round(assessment.score, 4), intent=event.intent, failure=failure,
+            suspicion=event.suspicion,
             frozen=not identity_lost and not failure,
         )
         return _AuditJob(event, assessment, snapshot, failure, create_time, identity_lost, epoch)
+
+    # -- rollback checkpoints --------------------------------------------------
+
+    def _checkpoint(self, workspace: Path | None) -> None:
+        if self.snapshots is None:
+            return
+        try:
+            self.snapshots.checkpoint(workspace)
+        except Exception:  # noqa: BLE001 - a snapshot problem must never stall scoring
+            log.exception("workspace checkpoint failed")
+
+    def _snapshot_call(self, name: str, *args) -> object:
+        if self.snapshots is None:
+            return None
+        try:
+            return getattr(self.snapshots, name)(*args)
+        except Exception:  # noqa: BLE001
+            log.exception("snapshot %s failed", name)
+            return None
 
     # -- System 2: audit, then resume or quarantine ----------------------------
 
@@ -402,6 +433,7 @@ class SwarmOrchestrator:
             superseded = self._epoch.get(pid, 0) != job.epoch
         if superseded:
             log.warning("Audit of pid %d discarded: the operator acted on it meanwhile", pid)
+            self._snapshot_call("release", pid)
             self._feed(pid, "event", "audit discarded: superseded by operator action")
             return Incident(
                 job.assessment,
@@ -437,6 +469,7 @@ class SwarmOrchestrator:
                     self.core.resume(pid, create_time=job.create_time)
                 except Exception:  # noqa: BLE001
                     log.exception("Resume of pid %d failed", pid)
+                self._snapshot_call("release", pid)
                 self._set_state(pid, AgentState.ACTIVE)
                 self._update(pid, phase="")
                 self._feed(pid, "event", f"FALSE ALARM (score {audit.score}); agent resumed (SIGCONT)")
@@ -450,6 +483,10 @@ class SwarmOrchestrator:
         except Exception:  # noqa: BLE001
             log.critical("FAILED to seal incident for pid %d; agent stays frozen", pid, exc_info=True)
 
+        rollback_ref = None
+        if path is not None and self._snapshot_call("commit", pid, path.name):
+            rollback_ref = path.name
+            self._feed(pid, "event", f"rollback available: cassandra --rollback {path.name}")
         terminated = False
         if self.kill_on_breach and not job.gone:
             try:
@@ -469,7 +506,7 @@ class SwarmOrchestrator:
         self._emit(
             "incident", pid=pid, verdict=audit.verdict.value, audit_score=audit.score,
             risk=round(job.assessment.score, 4), intent=event.intent, vault_path=str(path) if path else None,
-            sealed=path is not None, terminated=terminated, failure=job.failure,
+            sealed=path is not None, terminated=terminated, failure=job.failure, rollback=rollback_ref,
         )
         self._feed(pid, "event", f"{audit.verdict.value.upper()}: incident sealed" + (" and agent killed" if terminated else ""))
         return incident
@@ -507,6 +544,7 @@ class SwarmOrchestrator:
                     continue
                 job = self._trip(event)
                 if job is None:
+                    self._checkpoint(event.workspace)
                     continue
                 if job.failure:
                     # Nothing to audit and the agent may be partly running: seal now, don't queue.

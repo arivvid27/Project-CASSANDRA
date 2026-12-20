@@ -35,13 +35,20 @@ An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueErr
 | `--workspace DIR` | no | Agent sandbox to mirror into the bundle. Without it, `quarantined_files_snapshot/` is created empty. |
 | `--intent TEXT` | no | Declared task, shown to the auditor and passed to the scorer. |
 | `--threshold FLOAT` | no | Overrides `CASSANDRA_RISK_THRESHOLD`. |
-| `--scorer {laya,heuristic}` | no | `laya` (default) is not implemented yet and exits `2`. `heuristic` uses the rule-based scorer. |
+| `--scorer {laya,heuristic}` | no | `laya` (default) needs the `laya` package and exits `2` without it. `heuristic` uses the rule-based scorer. |
 | `--verify INCIDENT_DIR` | no | Verify a sealed incident and exit. |
 | `--auto-discover` (`--watch`) | no | Daemon mode: find agents with `--match-cmd` / `--watch-cgroup` instead of `--pid`. Needs `--ebpf` or `--agent-log-template`; headless; runs until `SIGTERM`. |
 | `--match-cmd REGEX`, `--exclude-cmd REGEX`, `--watch-cgroup PREFIX` | with `--auto-discover` | What to guard and what never to (all repeatable). |
 | `--scan-interval S`, `--agent-log-template PATH` | no | Daemon mode scan period (2 s) and an optional per-agent log (`{pid}` placeholder). |
 | `--export SINK` | no | Emit JSON events to `stdout`, `file=PATH`, `syslog[=TARGET]`, `webhook=URL` or `metrics=HOST:PORT` (repeatable). |
 | `--healthcheck [HOST:PORT]` | no | Probe a running daemon's `/healthz` and exit `0`/`1`. Needs no license. |
+| `--source {ebpf,tetragon,falco}` | no | Kernel sensor: the built-in helper (same as `--ebpf`), or an existing Tetragon / Falco. With the latter two, `--source-file PATH` (their JSON output) or `--source-command CMD`. See [integrations.md](integrations.md). |
+| `--no-payload-inspection`, `--tls-lib PATH` | no | With `--ebpf`: stop reading DNS names and TLS SNI from payloads; watch `SSL_read`/`SSL_write` in another library or binary for taint tracking. See [ebpf.md](ebpf.md). |
+| `--no-collusion`, `--swarm-shared DIR`, `--swarm-freeze {involved,all}`, `--swarm-min-hosts N` | no | Cross-agent correlation (on whenever kernel telemetry is on). See [integrations.md](integrations.md). |
+| `--export-policy {tetragon,falco}` | no | Profiling mode: after a clean run write a lockdown policy. With `--policy-out`, `--policy-name`, `--policy-enforce`, `--policy-scope`. |
+| `--hold -- COMMAND...` | no | Start the agent under a seccomp filter that parks risky syscalls until System 1 scores them. With `--hold-syscalls`, `--hold-timeout-ms`, `--hold-allow-on-timeout`. See [enforcement.md](enforcement.md). |
+| `--snapshot-workspace {off,auto,copy,btrfs,overlay}`, `--snapshot-interval S` | no | Keep clean checkpoints of the workspace (needs `--workspace`). |
+| `--rollback INCIDENT [--dry-run]` | no | Restore the workspace to its state before `INCIDENT` and exit. Needs no license. |
 
 The daemon flags and events are described in [deployment.md](deployment.md).
 

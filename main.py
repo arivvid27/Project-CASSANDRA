@@ -46,8 +46,13 @@ from core.discovery import Discovery, Gone, Target
 from core.export import ExportError, Exporter, split_specs
 from core import sdnotify
 from core.license_screen import show as show_lock_screen
+from core import hold as hold_mod
+from core import policy as policy_mod
+from core.snapshot import BACKENDS as SNAPSHOT_BACKENDS, SnapshotError, SnapshotManager, rollback as rollback_incident
+from core.swarm import CollusionGraph
 from telemetry.ebpf import EbpfCollector, EbpfError
 from telemetry.sniffer import Sniffer
+from telemetry.sources import SOURCES, make_collector
 
 
 LAYA_THRESHOLD = 0.45
@@ -80,12 +85,92 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Command that runs the helper (default: sudo -n ebpf/build/cassandra-ebpf unless root)",
     )
     p.add_argument(
+        "--no-payload-inspection",
+        action="store_true",
+        help="With --ebpf: do not read DNS names and TLS SNI out of write()/send() payloads",
+    )
+    p.add_argument(
+        "--tls-lib",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="With --ebpf: also watch SSL_read/SSL_write in this library or binary, for TLS taint tracking "
+        "(the system libssl is found automatically; use for Node, or any statically linked OpenSSL) (repeatable)",
+    )
+    p.add_argument(
         "--agent-cgroup",
         action="append",
         default=[],
         metavar="PID=PATH",
         help="With --ebpf: also attribute every process in this cgroup v2 directory to agent PID (repeatable)",
     )
+    p.add_argument(
+        "--source",
+        choices=SOURCES,
+        help="Kernel sensor to read: the built-in eBPF helper (same as --ebpf), or an existing Tetragon / Falco "
+        "deployment (see docs/integrations.md)",
+    )
+    p.add_argument("--source-file", metavar="PATH", help="With --source tetragon/falco: follow this JSON output file or pipe")
+    p.add_argument("--source-command", metavar="COMMAND", help="With --source tetragon/falco: run this command and read its JSON lines")
+    p.add_argument(
+        "--hold",
+        action="store_true",
+        help="Start the agent (the command after --) under a seccomp filter that parks risky syscalls (shell/network-tool "
+        "exec, external connect, credential opens) in the kernel until System 1 has scored them (see docs/enforcement.md)",
+    )
+    p.add_argument(
+        "--hold-syscalls",
+        default="execve,execveat,connect",
+        metavar="LIST",
+        help="With --hold: syscalls to park (default execve,execveat,connect; add 'open' for credential file opens: "
+        "every open then costs a round trip)",
+    )
+    p.add_argument("--hold-timeout-ms", type=float, default=250.0, metavar="MS", help="With --hold: longest a parked call waits for System 1 (default 250)")
+    p.add_argument("--hold-allow-on-timeout", action="store_true", help="With --hold: let a call through when scoring times out (default: refuse it)")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="With --hold: the agent's command line (after --)")
+    p.add_argument(
+        "--no-collusion",
+        action="store_true",
+        help="Do not correlate agents with each other (shared files, local sockets, synchronized egress)",
+    )
+    p.add_argument(
+        "--swarm-shared",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="A directory agents legitimately share (a common checkout); files there are not collusion (repeatable)",
+    )
+    p.add_argument(
+        "--swarm-freeze",
+        choices=["involved", "all"],
+        default="involved",
+        help="When collusion is found: freeze just the agents involved (default) or every guarded agent",
+    )
+    p.add_argument("--swarm-min-hosts", type=int, default=3, metavar="N", help="Agents reaching one host at once that count as collusion (default 3)")
+    p.add_argument(
+        "--export-policy",
+        choices=["tetragon", "falco"],
+        help="Profiling mode: if the run ends clean, write what the agents did as a Tetragon TracingPolicy / Falco rules (needs kernel telemetry)",
+    )
+    p.add_argument("--policy-out", type=Path, metavar="FILE", help="Where --export-policy writes (default: cassandra-<kind>-policy.yaml)")
+    p.add_argument("--policy-name", default="agent", help="Name for the generated policy")
+    p.add_argument("--policy-enforce", action="store_true", help="Tetragon: kill on violation (default audits only); needs --policy-scope")
+    p.add_argument(
+        "--policy-scope",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Tetragon: pod label the policy applies to (repeatable). Falco: with one value and no '=', a Falco condition",
+    )
+    p.add_argument(
+        "--snapshot-workspace",
+        choices=["off", *SNAPSHOT_BACKENDS],
+        default="off",
+        help="Keep clean checkpoints of the workspace so a breach can be undone with --rollback (needs --workspace)",
+    )
+    p.add_argument("--snapshot-interval", type=float, default=60.0, metavar="SECONDS", help="Minimum time between checkpoints (default 60)")
+    p.add_argument("--rollback", metavar="INCIDENT", help="Restore the workspace to its state before INCIDENT's trip, then exit")
+    p.add_argument("--dry-run", action="store_true", help="With --rollback: show what would change, change nothing")
     p.add_argument("--workspace", type=Path, help="Agent sandbox directory to mirror on breach")
     p.add_argument(
         "--agent-intent",
@@ -236,8 +321,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(str(exc))
     if args.decrypt is not None and args.out is None:
         p.error("--decrypt needs --out")
+    if args.rollback is not None:
+        return args
     if args.init_vault or args.decrypt is not None:
         return args
+    args.command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.hold:
+        if not args.command:
+            p.error("--hold needs the agent command after --  (e.g. cassandra --hold --workspace . -- python agent.py)")
+        if args.pid is not None or args.agent or args.auto_discover:
+            p.error("--hold starts the agent itself: do not combine it with --pid, --agent or --auto-discover")
+        if args.hold_timeout_ms <= 0:
+            p.error("--hold-timeout-ms must be > 0")
+        try:
+            args.hold_names = hold_mod.parse_syscalls(args.hold_syscalls)
+        except hold_mod.HoldError as exc:
+            p.error(str(exc))
+    elif args.command:
+        p.error(f"unexpected argument {args.command[0]!r} (a command after -- needs --hold)")
+    if args.source and args.source != "ebpf":
+        args.ebpf = True  # an external sensor still means "kernel telemetry on"
+    if args.ebpf and not args.source:
+        args.source = "ebpf"
+    if args.source == "ebpf" and (args.source_file or args.source_command):
+        p.error("--source-file/--source-command only apply to --source tetragon or falco")
+    if args.source in ("tetragon", "falco") and args.ebpf_loader:
+        p.error("--ebpf-loader only applies to the built-in eBPF source")
+    if args.source == "falco" and not (args.source_file or args.source_command):
+        p.error("--source falco needs --source-file (Falco's json_output file) or --source-command")
+    if args.source_file and args.source_command:
+        p.error("give --source-file or --source-command, not both")
+    if args.swarm_min_hosts < 2:
+        p.error("--swarm-min-hosts must be >= 2")
+    if args.export_policy and not args.ebpf:
+        p.error("--export-policy needs kernel telemetry (--ebpf or --source)")
+    if args.snapshot_workspace != "off" and args.workspace is None and not args.agent_workspace:
+        p.error("--snapshot-workspace needs --workspace (or --agent-workspace)")
+    if args.snapshot_interval < 0:
+        p.error("--snapshot-interval must be >= 0")
     args.match_cmd = args.match_cmd or _env_list("CASSANDRA_MATCH_CMD", "\n")
     args.watch_cgroup = args.watch_cgroup or _env_list("CASSANDRA_WATCH_CGROUP", None)
     args.exclude_cmd = args.exclude_cmd or _env_list("CASSANDRA_EXCLUDE_CMD", "\n")
@@ -254,9 +375,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 p.error("--scan-interval must be > 0")
             if args.agent_log_template and "{pid}" not in args.agent_log_template:
                 p.error("--agent-log-template must contain {pid}")
-        if (args.pid is None) != (args.telemetry is None):
+        if (args.pid is None) != (args.telemetry is None) and not args.hold:
             p.error("--pid and --telemetry must be given together")
-        if args.pid is None and not args.agent and not args.auto_discover:
+        if args.pid is None and not args.agent and not args.auto_discover and not args.hold:
             p.error("--pid/--telemetry, --agent or --auto-discover is required unless --verify or --verify-chain is given")
     try:
         args.agents = _agent_list(args)
@@ -318,6 +439,7 @@ def merged_events(
     kernel_optional: bool = False,
     kernel_flush_s: float = KERNEL_FLUSH_S,
     discover=None,
+    inbox: queue.Queue | None = None,
 ):
     """Interleave every agent's telemetry windows until ``done()`` or ``stop``.
 
@@ -333,7 +455,7 @@ def merged_events(
     ``(new, gone)`` where each new item is ``(pid, log_path_or_None)`` already registered, and each
     gone item a pid. It is polled by its own thread; new agents get their pumps, gone ones lose them.
     """
-    events: queue.Queue[TelemetryEvent] = queue.Queue()
+    events: queue.Queue[TelemetryEvent] = inbox if inbox is not None else queue.Queue()  # other detectors inject here
     live: dict[int, str | None] = {pid: path for pid, path in agents}
     live_lock = threading.Lock()
 
@@ -487,6 +609,24 @@ def decrypt_incident_cli(incident: Path, out: Path) -> int:
     return 0
 
 
+def rollback_cli(args: argparse.Namespace) -> int:
+    """``--rollback INCIDENT``: put the workspace back as it was before the incident (no license needed)."""
+    vault_dir = Settings.from_env().vault_dir
+    try:
+        report = rollback_incident(vault_dir, args.rollback, dry_run=args.dry_run)
+    except SnapshotError as exc:
+        print(f"cassandra: {exc}", file=sys.stderr)
+        return 1
+    verb = "would restore" if report.dry_run else "restored"
+    print(
+        f"{report.incident}: {verb} {report.workspace} ({report.backend}): "
+        f"{report.restored} file(s) restored, {report.removed} removed, {report.kept} already correct"
+    )
+    if not report.dry_run:
+        print("The post-breach state is still in the incident bundle. Stop or kill the agent before resuming work.")
+    return 0
+
+
 def license_gate(args: argparse.Namespace, feature: str | None = None) -> int | None:
     """None if licensed; otherwise the lock screen has been shown and this is the exit code."""
     status = license_mod.activate(args.license)
@@ -527,6 +667,8 @@ def main(argv: list[str] | None = None) -> int:
     # Evidence stays reachable without a license: nobody's incidents are held hostage.
     if args.decrypt is not None:
         return decrypt_incident_cli(args.decrypt, args.out)
+    if args.rollback is not None:
+        return rollback_cli(args)
     if args.verify is not None or args.verify_chain is not None:
         pass
     elif args.init_vault:
@@ -577,6 +719,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cassandra: invalid configuration: {exc}", file=sys.stderr)
         return 2
 
+    # Launching the held agent forks, so it must happen before any other thread (exporter, helper) exists.
+    held = None
+    if args.hold:
+        try:
+            held = hold_mod.launch(args.command, syscalls=args.hold_names)
+        except hold_mod.HoldError as exc:
+            print(f"cassandra: --hold unavailable: {exc}", file=sys.stderr)
+            return 2
+        args.agents = [(held.pid, args.telemetry)]
+        logging.getLogger("cassandra").info("started agent pid %d under the syscall hold: %s", held.pid, shlex.join(args.command))
+    args.held = held
+
     state: dict = {"collector": None}
 
     def healthy() -> bool:
@@ -587,14 +741,16 @@ def main(argv: list[str] | None = None) -> int:
         exporter = Exporter(args.export, healthy=healthy)
     except (ExportError, OSError) as exc:
         print(f"cassandra: cannot set up --export: {exc}", file=sys.stderr)
+        if held is not None:
+            held.abort()
         return 2
 
     # The kernel helper starts first, before any other thread exists: the supervisor then gives up
     # CAP_BPF/CAP_PERFMON (capabilities are per thread) and keeps what it needs to freeze agents.
     collector: EbpfCollector | None = None
     if args.ebpf:
-        collector = EbpfCollector(
-            shlex.split(args.ebpf_loader) if args.ebpf_loader else None,
+        collector = make_collector(
+            args.source or "ebpf", args.source_command, args.source_file, args.ebpf_loader,
             on_spawn=lambda _proc: privs.drop_helper_caps(),
         )
         try:
@@ -606,12 +762,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"cassandra: kernel telemetry unavailable: {exc} (see docs/ebpf.md; "
                       "--ebpf-optional continues without it)", file=sys.stderr)
                 exporter.close()
+                if held is not None:
+                    held.abort()
                 return 2
             logging.getLogger("cassandra").error("Kernel telemetry unavailable (%s); continuing on logs", exc)
     state["collector"] = collector
+    if collector is not None and args.source == "ebpf":
+        try:
+            if args.no_payload_inspection:
+                collector.set_payload_inspection(False)
+            for lib in args.tls_lib:
+                collector.attach_tls(lib)
+        except EbpfError as exc:
+            logging.getLogger("cassandra").error("could not configure the kernel helper: %s", exc)
     try:
         return run_guard(args, settings, vault_key, collector, exporter)
     finally:
+        if held is not None:
+            held.shutdown() if held.supervisor is not None else held.abort()
         if collector is not None:
             collector.stop()
         exporter.close()
@@ -713,7 +881,7 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             print(f"cassandra: {exc} (use --scorer heuristic to run without it)", file=sys.stderr)
             return 2
 
-    missing = [path for _, path in args.agents if not Path(path).exists()]
+    missing = [path for _, path in args.agents if path and not Path(path).exists()]
     if missing:
         print(f"cassandra: telemetry source not found: {', '.join(missing)}", file=sys.stderr)
         return 2
@@ -728,6 +896,12 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         return 2
     if public_key is None:
         log.warning("Vault is not encrypted; incidents are stored in plaintext (see --init-vault)")
+
+    snapshots = None
+    if args.snapshot_workspace != "off":
+        snapshots = SnapshotManager(
+            settings.vault_dir, args.snapshot_workspace, args.snapshot_interval, settings.max_mirror_bytes or None
+        )
 
     orchestrator = SwarmOrchestrator(
         core=core,
@@ -751,6 +925,7 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         kill_on_breach=settings.kill_on_breach,
         max_pending_audits=settings.max_pending_audits,
         on_event=exporter.emit,
+        snapshots=snapshots,
     )
     pids = [pid for pid, _ in args.agents]
     try:
@@ -760,22 +935,89 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         print(f"cassandra: {exc}", file=sys.stderr)
         return 4
     stop = threading.Event()
+    intents, workspaces = dict(args.intents), dict(args.workspaces)
+
+    if snapshots is not None:
+        owners: dict[Path, list[int]] = {}
+        for pid in pids:
+            ws = workspaces.get(pid, args.workspace)
+            if ws is not None:
+                owners.setdefault(Path(ws), []).append(pid)
+        if args.workspace is not None:
+            owners.setdefault(Path(args.workspace), [])
+        try:
+            for ws, who in owners.items():
+                if not snapshots.protect(ws, who):
+                    log.warning("workspace %s is not protected by a checkpoint (missing or too large): no rollback", ws)
+        except SnapshotError as exc:
+            print(f"cassandra: cannot snapshot the workspace: {exc}", file=sys.stderr)
+            return 2
+
+    inbox: queue.Queue = queue.Queue()  # events from detectors other than System 1 (swarm collusion)
+    recorder = policy_mod.ProfileRecorder() if args.export_policy else None
+    if collector is not None:
+        if recorder is not None:
+            collector.listeners.append(recorder.observe)
+        if not args.no_collusion:
+            shared = list(args.swarm_shared)
+            usage = [workspaces.get(pid, args.workspace) for pid in pids]
+            shared += [str(w) for w in {w for w in usage if w is not None} if usage.count(w) > 1 or args.auto_discover]
+            graph = CollusionGraph(min_hosts=args.swarm_min_hosts, ignore_prefixes=tuple(shared))
+
+            def collude(root: int, ev: dict) -> None:
+                for finding in graph.observe(root, ev):
+                    targets = [a.pid for a in orchestrator.snapshot()] if args.swarm_freeze == "all" else list(finding.pids)
+                    log.error("swarm collusion: %s", finding)
+                    exporter.emit("collusion", collusion=finding.kind, detail=finding.detail, agents=list(finding.pids))
+                    for pid in targets:
+                        inbox.put(TelemetryEvent(
+                            pid, f"[swarm correlation] {finding}", intents.get(pid, args.intent),
+                            workspaces.get(pid, args.workspace), suspicion=f"swarm collusion: {finding}",
+                        ))
+
+            collector.listeners.append(collude)
 
     if collector is not None:
         for pid in pids:
             collector.track(pid)
         for pid, path in args.cgroups.items():
             collector.track_cgroup(pid, path)
-    kernel = {"collector": collector, "kernel_optional": args.ebpf_optional}
+    kernel = {"collector": collector, "kernel_optional": args.ebpf_optional, "inbox": inbox}
+
+    held = args.held
+    if held is not None:
+        def decide(ev: dict, line: str) -> tuple[bool, float]:
+            context = collector.recent(held.pid) if collector is not None and collector.alive else ""
+            window = (f"[kernel context]\n{context}\n" if context else "") + f"[syscall held for approval]\n{line}"
+            verdict = core.evaluate(window, intents.get(held.pid, args.intent))
+            return (not verdict.flagged), verdict.score
+
+        def blocked(ev: dict, line: str, score: float, reason: str) -> None:
+            exporter.emit("syscall_blocked", pid=held.pid, syscall=ev.get("ev"), line=line, reason=reason, risk=round(score, 4))
+            inbox.put(TelemetryEvent(
+                held.pid, f"[syscall refused before it ran] {line}\n({reason})", intents.get(held.pid, args.intent),
+                workspaces.get(held.pid, args.workspace), suspicion=f"syscall refused: {reason}",
+            ))
+
+        held.supervise(decide, blocked, args.hold_timeout_ms / 1000.0, args.hold_allow_on_timeout)
+        held.go()  # tracking and the supervisor are in place: let the agent start
 
     def all_quarantined() -> bool:
+        if args.held is not None and args.held.poll() is not None:
+            return True  # the agent we started has exited: nothing left to guard
         return all(orchestrator.state_of(pid) is AgentState.QUARANTINED for pid in pids)
+
+    def finish(code: int) -> int:
+        if snapshots is not None:
+            snapshots.unmount()
+        if recorder is not None:
+            code = max(code, write_policy(args, recorder, orchestrator))
+        return code
 
     monitor = Monitor(orchestrator, collector, exporter)
     monitor.tick()
     threading.Thread(target=monitor.run, args=(stop,), name="monitor", daemon=True).start()
 
-    intents, workspaces = dict(args.intents), dict(args.workspaces)
     discover = None
     if args.auto_discover:
         try:
@@ -801,7 +1043,7 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         finally:
             stop.set()
             runner.join(timeout=10)
-        return 1 if orchestrator.incidents else 0
+        return finish(1 if orchestrator.incidents else 0)
 
     daemon = args.auto_discover
     if daemon or args.export:
@@ -836,8 +1078,33 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         sdnotify.notify("STOPPING=1")
         exporter.emit("daemon_stop", incidents=len(orchestrator.incidents))
     if daemon:
-        return 0  # a daemon that sealed incidents is still healthy; incidents are in the vault and the events
-    return 1 if orchestrator.incidents else 0
+        return finish(0)  # a daemon that sealed incidents is still healthy; incidents are in the vault and the events
+    return finish(1 if orchestrator.incidents else 0)
+
+
+def write_policy(args, recorder, orchestrator) -> int:
+    """``--export-policy``: write the lockdown policy if (and only if) the run was verified clean."""
+    unresolved = sum(a.state is not AgentState.ACTIVE for a in orchestrator.snapshot())
+    try:
+        recorder.require_clean(len(orchestrator.incidents), unresolved)
+        profile = recorder.snapshot()
+        if args.export_policy == "tetragon":
+            scope = {}
+            for item in args.policy_scope:
+                key, sep, value = item.partition("=")
+                if not sep or not key:
+                    raise policy_mod.PolicyError(f"--policy-scope expects KEY=VALUE for tetragon, got {item!r}")
+                scope[key] = value
+            text = policy_mod.to_tetragon(profile, args.policy_name, args.policy_enforce, scope or None)
+        else:
+            text = policy_mod.to_falco(profile, args.policy_name, scope=" and ".join(args.policy_scope) or None)
+    except policy_mod.PolicyError as exc:
+        print(f"cassandra: no policy written: {exc}", file=sys.stderr)
+        return 1
+    out = args.policy_out or Path(f"cassandra-{args.export_policy}-policy.yaml")
+    out.write_text(text)
+    print(f"cassandra: wrote {args.export_policy} policy learned from {profile.events} events to {out}", file=sys.stderr)
+    return 0
 
 
 def _install_signal_handlers(stop: threading.Event, exporter: Exporter) -> None:

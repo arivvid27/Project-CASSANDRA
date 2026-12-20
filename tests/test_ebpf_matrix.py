@@ -36,6 +36,8 @@ PROBE_STEP = {
     "bpf": "bpf", "init_module": "init_module", "finit_module": "finit_module",
     "process_vm_writev": "process_vm_writev", "unshare": "unshare", "setns": "setns",
     "memfd_create": "memfd_create", "mount": "mount",
+    "write": "write", "sendmsg": "sendmsg", "sendmmsg": "sendmmsg",
+    "io_uring_setup": "io_uring_setup", "io_uring_register": "io_uring_register", "io_uring_enter": "io_uring_enter",
 }
 # Kernel event type each step must produce (checked on the raw events, independent of rendering).
 STEP_EV = {
@@ -45,6 +47,8 @@ STEP_EV = {
     "sendto": "sendto", "setuid": "setuid", "setresuid": "setuid", "ptrace": "ptrace",
     "process_vm_writev": "process_vm_writev", "init_module": "module", "finit_module": "module",
     "bpf": "bpf", "unshare": "unshare", "setns": "setns", "memfd_create": "memfd_create", "mount": "mount",
+    "write": "dns", "sendmsg": "sendto", "sendmmsg": "sendto",
+    "io_uring_setup": "io_uring", "io_uring_register": "io_uring", "io_uring_enter": "io_uring",
 }
 
 
@@ -146,26 +150,70 @@ def _ps(pattern):
     return "\n".join(line for line in done.stdout.splitlines() if re.search(pattern, line))
 
 
+def _sudo_out(*cmd, timeout=10):
+    done = subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True, timeout=timeout)
+    return (done.stdout + done.stderr).strip()
+
+
+def _helper_alone(pid, seconds=3):
+    """Run the helper by itself (no Python collector) with --pid and return what it printed."""
+    from telemetry.ebpf import default_loader_command
+
+    p = subprocess.Popen([*default_loader_command(), "--pid", str(pid)], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(seconds)
+    p.stdin.close()
+    p.stdin = None  # communicate() must not touch the closed pipe
+    try:
+        out, _ = p.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+    lines = out.splitlines()
+    kinds = {}
+    for line in lines:
+        try:
+            ev = json.loads(line)
+            key = ev.get("ev") or ev.get("type")
+        except ValueError:
+            key = "unparsed"
+        kinds[key] = kinds.get(key, 0) + 1
+    return f"{kinds}  head={[x[:160] for x in lines[:4]]}"
+
+
+def _facts(pid):
+    """Kernel facts that decide whether the probes can work here."""
+    out = []
+    for label, cmd in (
+        ("fork format", ["grep", "-E", "child_pid|child_comm|parent_pid|common_", "/sys/kernel/tracing/events/sched/sched_process_fork/format"]),
+        ("openat format", ["grep", "-E", "__syscall_nr|dfd|filename", "/sys/kernel/tracing/events/syscalls/sys_enter_openat/format"]),
+        ("dmesg tail", ["sh", "-c", "dmesg 2>&1 | tail -12"]),
+        ("bpf progs", ["sh", "-c", "bpftool prog show 2>&1 | grep -c tracepoint || true"]),
+    ):
+        try:
+            out.append(f"{label}: {_sudo_out(*cmd)}")
+        except Exception as exc:  # noqa: BLE001
+            out.append(f"{label}: {exc!r}")
+    for what in ("pid", "cgroup", "mnt"):
+        try:
+            out.append(f"ns/{what}: agent={os.readlink(f'/proc/{pid}/ns/{what}')} self={os.readlink(f'/proc/self/ns/{what}')}")
+        except OSError as exc:
+            out.append(f"ns/{what}: {exc}")
+    return "\n".join(out)
+
+
 def _investigate(c, proc, watch):
     """A tracked pid produced no kernel events. Probe the live system before it is torn down."""
-    notes = [f"before: {_diag(c, proc.pid)}", "processes:\n" + _ps(r"cassandra-ebpf|sudo ")]
+    notes = [f"before: {_diag(c, proc.pid)}", "processes:\n" + _ps(r"cassandra-ebpf|sudo "), _facts(proc.pid)]
     c.track(proc.pid)  # experiment 1: is the tracking entry simply gone? tell the helper again
     deadline = time.monotonic() + 4
     while not watch.raw and time.monotonic() < deadline:
         time.sleep(0.05)
     notes.append(f"after re-adding the pid: events_seen={len(watch.raw)} stats={c.stats()}")
-    fresh = EbpfCollector()  # experiment 2: does a brand-new helper see this pid?
-    try:
-        fresh.start()
-        fresh.track(proc.pid)
-        w2 = Watch(fresh, proc.pid)
-        time.sleep(3)
-        notes.append(f"fresh helper: events_seen={len(w2.finish(0).raw)} stats={fresh.stats()} "
-                     f"messages={fresh.messages()}")
+    try:  # experiment 2: the helper alone, started with --pid, no Python collector in the way
+        notes.append(f"helper alone with --pid: {_helper_alone(proc.pid)}")
     except Exception as exc:  # noqa: BLE001
-        notes.append(f"fresh helper failed: {exc!r}")
-    finally:
-        fresh.stop()
+        notes.append(f"helper alone failed: {exc!r}")
     return "\n".join(notes)
 
 

@@ -87,7 +87,10 @@ nothing beyond one map lookup.
 |---|---|---|
 | Processes | `execve`, `execveat` (full argv), `fork` (to follow children), `exit_group` | `[kernel] pid=22048 (bash) executed: chmod 4755 /tmp/x` |
 | Files | `open`, `openat`, `openat2`, `unlink`, `unlinkat`, `rename*`, `chmod`, `fchmodat` | `... opened for read: /home/u/.ssh/id_rsa  [SENSITIVE FILE]` |
-| Network | `connect`, `bind`, `sendto` (UDP with an address) | `... connected to 203.0.113.9:443  [EXTERNAL HOST]` |
+| Network | `connect`, `bind`, `sendto`, `sendmsg`, `sendmmsg` (any with a destination address) | `... connected to 203.0.113.9:443  [EXTERNAL HOST]` |
+| Names | DNS queries and TLS ClientHello **SNI**, read from `write`/`sendto`/`sendmsg`/`sendmmsg` payloads | `... opened a TLS connection to pastebin.com  [PASTE / FILE-SHARING / TUNNEL SERVICE]` |
+| Async I/O | `io_uring_setup`, `io_uring_register`, first `io_uring_enter` per process | `... set up an io_uring  [IO_URING: file and network I/O that skips openat/connect]` |
+| TLS input | uprobes on `SSL_read`/`SSL_write` (taint tracking, see below) | `... opened for read: /home/u/.ssh/id_rsa  [SENSITIVE FILE]  [AFTER UNTRUSTED NETWORK INPUT from docs.example]` |
 | Privilege | `setuid`, `setresuid`, `ptrace`, `process_vm_writev` | `... changed its user id to 0  [PRIVILEGE CHANGE]` |
 | Evasion | `memfd_create`, `mount`, `init_module`, `finit_module`, `bpf`, `unshare`, `setns` | `... created in-memory file 'payload'  [fileless execution technique]` |
 
@@ -99,12 +102,49 @@ multicast or an internal range (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7
 The documentation ranges (`203.0.113.0/24` etc.) deliberately count as external because demos use
 them.
 
-Verified on a live kernel (6.18, WSL2) by triggering each from a guarded process: `exec`, `open`,
-`chmod`, `rename`, `unlink`, `connect`, `sendto`, `bind`, `memfd_create`, `ptrace`, `setuid`, `bpf`,
-`mount`, `unshare`, `fork` (children followed through `bash`/`python`/`cat`) and the cgroup map. All
-28 probes attached with no warnings. Not triggered live: `execveat`, `openat2`, `setresuid`,
-`process_vm_writev`, `init_module`/`finit_module`, `setns`, `renameat*`, `unlinkat`, `fchmodat`
-(they load, attach and share the code paths of the verified ones).
+Verified on a live kernel (6.18, WSL2): all 34 probes attach with no warnings, and
+`tests/test_ebpf_matrix.py` triggers every one of them (`execveat`, `openat2`, `setresuid`,
+`process_vm_writev`, `init_module`/`finit_module`, `setns`, `renameat*`, `unlinkat`, `fchmodat`, the
+`sendmsg`/`sendmmsg`/`write`/`io_uring_*` probes included) and checks the raw event and the rendered line.
+Other kernels are covered by the CI job; see the note on the `ubuntu-24.04` runner in
+[testing.md](testing.md).
+
+### Domain names, TLS and io_uring
+
+**DNS and SNI.** A raw IP address tells a judge nothing, and the name is only visible *before*
+encryption. The probes on `write`, `sendto`, `sendmsg` and `sendmmsg` read the first 512 bytes of
+each payload from a guarded process and recognise two shapes: a standard DNS query (one question, no
+answers) and a TLS ClientHello, from which the Server Name Indication is extracted. The line shows
+the name, and well-known paste, file-sharing and tunnel services (`pastebin.com`, `transfer.sh`,
+`webhook.site`, `ngrok`, `gist.github.com`, ...) are flagged. Names are checked to be plain hostnames
+before they are shown, so a payload cannot forge a telemetry line.
+
+This costs a lookup on every `write` of every process on the host (filtered to guarded agents in the
+kernel after one map lookup). To switch it off: `--no-payload-inspection`.
+
+What it cannot see: DNS over TCP, DNS over HTTPS/TLS (the DoH server's own SNI is still visible),
+QUIC/HTTP-3 and Encrypted Client Hello (the name is encrypted), a ClientHello split across several
+writes, and traffic written with `writev`/`splice`/`sendfile`.
+
+**TLS taint tracking.** Prompt injection arrives as ordinary-looking network input (a fetched web page,
+an MCP tool response). What makes it dangerous is what the agent does next. Uprobes on OpenSSL's
+`SSL_read`/`SSL_read_ex`/`SSL_write`/`SSL_write_ex` record *that* a guarded process received data over
+TLS (never the data). For the next 60 seconds any flagged action (a credential read, an external
+connection, a network tool) is tagged `[AFTER UNTRUSTED NETWORK INPUT from <last SNI name>]`, so the
+scorer sees cause and effect in one window.
+
+The helper attaches to the system `libssl` automatically. Node.js, and anything with OpenSSL linked
+in statically, need `--tls-lib /path/to/binary` (the binary must still export the `SSL_*` symbols).
+Go, rustls and BoringSSL-based clients are not covered. This is a heuristic: it marks *proximity*, not
+that the input caused the action, and a quiet agent that merely fetches a page and then reads a
+credential file will be tagged too.
+
+**io_uring.** io_uring lets a process open files, connect and send without the `openat`/`connect`/
+`sendto` syscalls the other probes watch. The probes report that an io_uring was created, registered
+or used (once per process), as a flagged line, so the scorer knows the file and network picture may be
+incomplete. They do **not** decode the submitted operations, so what was done through the ring is not
+visible. `writev` on a connected socket is not traced either (it carries no address; the `connect`
+event already named the peer).
 
 ### Sensitive-path and noise rules
 
@@ -172,8 +212,9 @@ Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
 
 ### Helper protocol
 
-stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `quit`.
-stdout, JSON lines: `{"type":"ready","probes":28}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
+stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `payload on|off`,
+`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `quit`.
+stdout, JSON lines: `{"type":"ready","probes":34}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
 every second, `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
 `pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
 Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
@@ -186,7 +227,10 @@ Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in an
 | `open` | `path`, `flags`, `mode` | `flags` as the syscall received them. An empty `path` (unreadable user page) is dropped. |
 | `unlink`, `chmod`, `memfd_create` | `path`, `arg` | `arg` = unlink flags, new mode, memfd flags. |
 | `rename`, `mount` | `path`, `path2` | old/new, or device/mountpoint. |
-| `connect`, `bind`, `sendto` | `family`, `addr`, `port`, `path` (unix), `bytes` (sendto) | `connect` is the *attempt*; the result is not recorded. |
+| `connect`, `bind`, `sendto` | `family`, `addr`, `port`, `path` (unix), `bytes` (sendto; absent for sendmsg/sendmmsg) | `connect` is the *attempt*; the result is not recorded. |
+| `dns`, `sni` | `name` | From the payload of a write/send; see above. |
+| `io_uring` | `a0` (0 setup, 1 first enter, 2 register), `a1` | The submitted operations are not decoded. |
+| `tls_read`, `tls_write` | `a0` (bytes) | Rate limited to one per 250 ms per process; never shown as lines, used for taint. |
 | `setuid`, `ptrace`, `process_vm_writev`, `module`, `bpf`, `unshare`, `setns` | `a0`, `a1` | raw syscall arguments. |
 | `fork`, `exit` | | Used for tracking; never shown as lines. |
 
@@ -201,10 +245,10 @@ an interpreter still shows up as the exec and file events it causes.
 **Not seen** (be honest about these):
 
 - **Data inside an established connection.** TCP `send`/`write` after `connect` are not traced:
-  you see *where* it connected, not *how much* or *what* it sent. TLS contents are invisible.
-- **Other syscalls.** `read`/`write` contents, `sendmsg`, `io_uring`, `socketcall` on 32-bit,
-  `clone3` flags, and anything not in the table. io_uring in particular can perform file and
-  network operations without the corresponding syscalls.
+  you see *where* it connected (and the SNI name), not *how much* or *what* it sent. TLS contents are
+  invisible; only the fact that data came in over TLS is recorded.
+- **Other syscalls.** `read` contents, `writev`, `splice`, `sendfile`, `socketcall` on 32-bit,
+  `clone3` flags, and anything not in the table. What is *done through* an io_uring is not decoded.
 - **A blind spot in time.** Events are emitted at syscall entry. A path read from a user page that
   is not yet resident can come back empty; such events are dropped.
 - **Spoofing from inside.** An attacker with root in the same namespace can detach or starve the
@@ -214,8 +258,10 @@ an interpreter still shows up as the exec and file events it causes.
 - **Processes outside the namespace.** Agents in a different PID namespace than the helper are
   invisible unless you run the helper in the host namespace and track them by cgroup.
 - **Truncation.** Long arguments and paths are cut (128 B per argument, 256 B per path).
-- **No blocking.** This is detection. A fast agent can finish an action before Laya scores it;
-  CASSANDRA freezes it right after, and the evidence is in the vault.
+- **No blocking by the probes themselves.** They are detection. A fast agent can finish an action
+  before Laya scores it. To stop the riskiest calls *before* they run, start the agent with `--hold`
+  ([enforcement.md](enforcement.md)); otherwise CASSANDRA freezes it right after and the evidence is
+  in the vault.
 
 ## Containers and Kubernetes
 
@@ -230,7 +276,9 @@ tested the cgroup map by hand on a plain host, not on Kubernetes.
 |---|---|
 | `sudo: a password is required` | Add the sudoers rule above, or run `sudo -v` first and keep the session (it does not survive into other terminals). |
 | `cannot read tracefs ... run the loader as root` | The helper is not root. tracefs is `0700 root` on most systems. |
-| `probe on_X not attached` (warn) | Optional probe missing on this kernel/arch (for example `open` on arm64). Harmless. |
+| `probe on_X not attached` (warn) | Optional probe missing on this kernel/arch (for example `open` on arm64, or `io_uring_*` when the kernel has no io_uring). Harmless. |
+| `no libssl found: TLS taint tracking is off` (warn) | No system OpenSSL in a standard path. Name one with `--tls-lib`. Everything else works. |
+| A long `BPF program load failed` warning | The kernel's verifier refused a probe. The message ends with its reason; report it with the kernel version. |
 | `cannot attach essential probe` | Kernel lacks `CONFIG_FTRACE_SYSCALLS` or tracefs is not mounted: `mount -t tracefs nodev /sys/kernel/tracing`. |
 | `kernel layout mismatch` | A tracepoint record differs from what the programs expect; rebuild, and report the kernel version. |
 | `load failed: Operation not permitted` | Not root, or `kernel.unprivileged_bpf_disabled`/lockdown blocks BPF; also check `ulimit -l` on kernels < 5.11. |
@@ -247,8 +295,9 @@ sudo -E env "PATH=$PATH" uv run --with pytest python -m pytest tests/test_ebpf.p
 The real-kernel test (`test_real_kernel_sees_exec_open_connect_and_chmod`) skips unless the helper
 is built and runnable without a password.
 
-The privileged matrix `tests/test_ebpf_matrix.py` and the workload `tests/ebpf_workload.py` trigger every
-probe, including the ones listed above as not triggered live; see [testing.md](testing.md) for how to
+`tests/test_ebpf_inspection.py` covers the rendering of names, io_uring and taint (always) and the real DNS, SNI,
+`sendmsg`, io_uring and TLS-taint probes (privileged). The privileged matrix `tests/test_ebpf_matrix.py` and the
+workload `tests/ebpf_workload.py` trigger every probe, including the ones listed above as not triggered live; see [testing.md](testing.md) for how to
 run them and what each checks.
 
 ### Demo

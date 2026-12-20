@@ -37,6 +37,11 @@ enum cass_event_type {
 	EV_MEMFD,
 	EV_UNSHARE,
 	EV_SETNS,
+	EV_IO_URING, /* a0: 0 setup, 1 first enter, 2 register; a1: entries / opcode */
+	EV_DNS, /* s1: the name in a plaintext DNS query */
+	EV_SNI, /* s1: the Server Name Indication of a TLS ClientHello */
+	EV_TLS_READ, /* a0: bytes received over TLS (uprobe on SSL_read), rate limited */
+	EV_TLS_WRITE, /* a0: bytes sent over TLS (uprobe on SSL_write), rate limited */
 };
 
 enum cass_stat {

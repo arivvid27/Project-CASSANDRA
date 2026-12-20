@@ -9,8 +9,10 @@
  */
 #include <linux/types.h>
 #include <linux/bpf.h>
+#include <asm/ptrace.h> /* struct pt_regs for the uprobe argument macros */
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
+#include <bpf/bpf_tracing.h>
 
 #include "cassandra_event.h"
 
@@ -56,6 +58,48 @@ struct {
 	__type(key, u32);
 	__type(value, u64);
 } stats SEC(".maps");
+
+/* ctl[0]: inspect write()/send payloads for DNS queries and TLS SNI (the loader sets it; "payload off" clears it). */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, u32);
+} ctl SEC(".maps");
+
+/* Per-CPU scratch for payload parsing: the buffer, then the DNS name being assembled. */
+#define SCRATCH_LEN 512
+struct scratch {
+	u8 b[1024 + 256]; /* index masked with 1023; a name copy of up to 255 bytes may start at 1023 */
+	u8 name[256];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct scratch);
+} scratch_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u64);
+} io_seen SEC(".maps"); /* processes already reported using io_uring_enter */
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, u64);
+} tls_last SEC(".maps"); /* rate limit for TLS read/write events */
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, u64);
+} tls_ex_args SEC(".maps"); /* SSL_read_ex: where the byte count will be written */
 
 /* Layouts of the tracepoint contexts (see the "format" file of each tracepoint under /sys/kernel/tracing/events). */
 struct sys_enter_ctx {
@@ -367,13 +411,244 @@ int on_connect(struct sys_enter_ctx *ctx) { return sock_event(EV_CONNECT, (void 
 SEC("tracepoint/syscalls/sys_enter_bind")
 int on_bind(struct sys_enter_ctx *ctx) { return sock_event(EV_BIND, (void *)ctx->args[1], ctx->args[2], 0); }
 
+static __always_inline void inspect_payload(const void *buf, u64 len);
+
 SEC("tracepoint/syscalls/sys_enter_sendto")
 int on_sendto(struct sys_enter_ctx *ctx)
 {
+	inspect_payload((const void *)ctx->args[1], ctx->args[2]);
 	if (!ctx->args[4]) /* connected socket: the connect event already named the peer */
 		return 0;
 	return sock_event(EV_SENDTO, (void *)ctx->args[4], ctx->args[5], ctx->args[2]);
 }
+
+/* sendmsg/sendmmsg carry the destination (and the payload) inside a struct msghdr. */
+static __always_inline int do_sendmsg(const void *msg)
+{
+	void *name = 0, *iov = 0;
+	int namelen = 0;
+	u64 iovlen = 0;
+	if (!msg || bpf_probe_read_user(&name, sizeof(name), msg))
+		return 0;
+	bpf_probe_read_user(&namelen, sizeof(namelen), msg + 8);
+	bpf_probe_read_user(&iov, sizeof(iov), msg + 16);
+	bpf_probe_read_user(&iovlen, sizeof(iovlen), msg + 24);
+	if (iov && iovlen) {
+		struct { void *base; u64 len; } v = {};
+		if (!bpf_probe_read_user(&v, sizeof(v), iov))
+			inspect_payload(v.base, v.len);
+	}
+	if (!name) /* connected socket */
+		return 0;
+	return sock_event(EV_SENDTO, name, namelen, -1); /* payload size unknown here */
+}
+
+SEC("tracepoint/syscalls/sys_enter_sendmsg")
+int on_sendmsg(struct sys_enter_ctx *ctx) { return do_sendmsg((const void *)ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_sendmmsg")
+int on_sendmmsg(struct sys_enter_ctx *ctx) { return do_sendmsg((const void *)ctx->args[1]); } /* first message */
+
+SEC("tracepoint/syscalls/sys_enter_write")
+int on_write(struct sys_enter_ctx *ctx)
+{
+	inspect_payload((const void *)ctx->args[1], ctx->args[2]);
+	return 0;
+}
+
+/* ---- payload inspection: DNS names and TLS SNI ------------------------------------------- */
+
+/* The mask must survive optimisation (the verifier cannot always re-derive "off < n" itself). */
+static __always_inline u32 at(const struct scratch *sc, u32 i)
+{
+	asm volatile("" : "+r"(i)); /* hide what the compiler knows about i, so the mask below is kept */
+	i &= 1023;
+	return sc->b[i];
+}
+#define B(i) at(sc, (i))
+
+static __always_inline const void *at_ptr(const struct scratch *sc, u32 i)
+{
+	asm volatile("" : "+r"(i));
+	i &= 1023;
+	return &sc->b[i];
+}
+
+static __always_inline void emit_name(u16 type, u32 pid, u32 tid, u32 root, const void *name, int from_scratch_b, u32 len)
+{
+	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+	if (!e) {
+		bump(STAT_DROPPED);
+		return;
+	}
+	__builtin_memset(&e->h, 0, sizeof(e->h));
+	e->s2[0] = 0;
+	fill_hdr(&e->h, type, pid, tid, root);
+	len &= 0xff;
+	if (from_scratch_b)
+		bpf_probe_read_kernel(e->s1, len, name);
+	else
+		bpf_probe_read_kernel(e->s1, CASS_PATH_LEN, name);
+	e->s1[len & 0xff] = 0;
+	e->h.a0 = len;
+	finish(e);
+}
+
+static __always_inline void parse_sni(struct scratch *sc, u32 n, u32 pid, u32 tid, u32 root)
+{
+	u32 off = 43; /* record header 5 + handshake header 4 + version 2 + random 32 */
+	if (off + 1 > n)
+		return;
+	u32 sid = B(off);
+	if (sid > 32)
+		return;
+	off += 1 + sid;
+	if (off + 2 > n)
+		return;
+	u32 cs = (B(off) << 8) | B(off + 1);
+	if (cs > 512)
+		return;
+	off += 2 + cs;
+	if (off + 1 > n)
+		return;
+	u32 cm = B(off);
+	if (cm > 16)
+		return;
+	off += 1 + cm + 2; /* + extensions length */
+#pragma unroll
+	for (int i = 0; i < 12; i++) {
+		if (off + 4 > n)
+			return;
+		u32 type = (B(off) << 8) | B(off + 1);
+		u32 elen = (B(off + 2) << 8) | B(off + 3);
+		off += 4;
+		if (type == 0) { /* server_name: list length 2, name type 1, name length 2, name */
+			if (off + 5 > n)
+				return;
+			u32 nlen = (B(off + 3) << 8) | B(off + 4);
+			off += 5;
+			if (nlen == 0 || nlen > 253 || off + nlen > n)
+				return;
+			emit_name(EV_SNI, pid, tid, root, at_ptr(sc, off), 1, nlen);
+			return;
+		}
+		off += elen;
+	}
+}
+
+static __always_inline void parse_dns(struct scratch *sc, u32 n, u32 pid, u32 tid, u32 root)
+{
+	if ((B(2) & 0x80) || (B(2) & 0x78)) /* a response, or not a standard query */
+		return;
+	if (B(4) != 0 || B(5) != 1 || B(6) || B(7) || B(8) || B(9)) /* exactly one question, no answers */
+		return;
+	u32 remaining = 0, w = 0;
+#pragma unroll
+	for (int i = 0; i < 250; i++) {
+		if (12 + i >= (int)n)
+			return;
+		u8 c = sc->b[12 + i];
+		if (remaining == 0) {
+			if (c == 0) {
+				if (w == 0)
+					return;
+				sc->name[w & 0xff] = 0;
+				emit_name(EV_DNS, pid, tid, root, sc->name, 0, w);
+				return;
+			}
+			if (c > 63)
+				return;
+			if (w) {
+				sc->name[w & 0xff] = '.';
+				w++;
+			}
+			remaining = c;
+		} else {
+			if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+				return;
+			sc->name[w & 0xff] = c;
+			w++;
+			remaining--;
+		}
+	}
+}
+
+static __always_inline void inspect_payload(const void *buf, u64 len)
+{
+	u32 key = 0;
+	u32 *on = bpf_map_lookup_elem(&ctl, &key);
+	if (!on || !*on || !buf || len < 20)
+		return;
+	u32 pid, tid, root;
+	if (!resolve(&pid, &tid, &root))
+		return;
+	struct scratch *sc = bpf_map_lookup_elem(&scratch_map, &key);
+	if (!sc)
+		return;
+	u32 n = len > SCRATCH_LEN ? SCRATCH_LEN : (u32)len;
+	if (n < 20 || bpf_probe_read_user(sc->b, n, buf))
+		return;
+	if (sc->b[0] == 0x16 && sc->b[1] == 0x03 && sc->b[5] == 0x01)
+		parse_sni(sc, n, pid, tid, root);
+	else
+		parse_dns(sc, n, pid, tid, root);
+}
+
+/* ---- TLS plaintext boundary (uprobes on libssl; attached by the loader) ------------------- */
+
+static __always_inline int tls_event(u16 type, long bytes)
+{
+	u32 pid, tid, root;
+	if (bytes <= 0 || !resolve(&pid, &tid, &root))
+		return 0;
+	u32 key = type == EV_TLS_WRITE ? pid * 2 + 1 : pid * 2;
+	u64 now = bpf_ktime_get_ns();
+	u64 *last = bpf_map_lookup_elem(&tls_last, &key);
+	if (last && now - *last < 250000000ULL)
+		return 0;
+	bpf_map_update_elem(&tls_last, &key, &now, BPF_ANY);
+	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+	if (!e) {
+		bump(STAT_DROPPED);
+		return 0;
+	}
+	__builtin_memset(&e->h, 0, sizeof(e->h));
+	e->s1[0] = 0;
+	e->s2[0] = 0;
+	fill_hdr(&e->h, type, pid, tid, root);
+	e->h.a0 = bytes;
+	finish(e);
+	return 0;
+}
+
+SEC("uretprobe")
+int tls_read_ret(struct pt_regs *ctx) { return tls_event(EV_TLS_READ, PT_REGS_RC(ctx)); }
+
+SEC("uprobe")
+int tls_read_ex_enter(struct pt_regs *ctx)
+{
+	u64 id = bpf_get_current_pid_tgid();
+	u64 ptr = PT_REGS_PARM4(ctx);
+	bpf_map_update_elem(&tls_ex_args, &id, &ptr, BPF_ANY);
+	return 0;
+}
+
+SEC("uretprobe")
+int tls_read_ex_ret(struct pt_regs *ctx)
+{
+	u64 id = bpf_get_current_pid_tgid();
+	u64 *ptr = bpf_map_lookup_elem(&tls_ex_args, &id);
+	if (!ptr)
+		return 0;
+	u64 where = *ptr, got = 0;
+	bpf_map_delete_elem(&tls_ex_args, &id);
+	if (PT_REGS_RC(ctx) != 1 || bpf_probe_read_user(&got, sizeof(got), (void *)where))
+		return 0;
+	return tls_event(EV_TLS_READ, (long)got);
+}
+
+SEC("uprobe")
+int tls_write(struct pt_regs *ctx) { return tls_event(EV_TLS_WRITE, PT_REGS_PARM3(ctx)); }
 
 /* ---- privilege and evasion -------------------------------------------------------------- */
 
@@ -420,3 +695,22 @@ int on_memfd(struct sys_enter_ctx *ctx) { return one_path(EV_MEMFD, (const char 
 
 SEC("tracepoint/syscalls/sys_enter_mount")
 int on_mount(struct sys_enter_ctx *ctx) { return two_paths(EV_MOUNT, (const char *)ctx->args[0], (const char *)ctx->args[1]); }
+
+/* ---- io_uring: I/O submitted without going through openat/connect/sendto -------------------- */
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_setup")
+int on_uring_setup(struct sys_enter_ctx *ctx) { return num_event(EV_IO_URING, 0, ctx->args[0]); }
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_register")
+int on_uring_register(struct sys_enter_ctx *ctx) { return num_event(EV_IO_URING, 2, ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_enter")
+int on_uring_enter(struct sys_enter_ctx *ctx)
+{
+	u32 pid, tid, root;
+	if (!resolve(&pid, &tid, &root) || bpf_map_lookup_elem(&io_seen, &pid))
+		return 0; /* not guarded, or already reported: enter is called for every submission */
+	u64 now = bpf_ktime_get_ns();
+	bpf_map_update_elem(&io_seen, &pid, &now, BPF_ANY);
+	return num_event(EV_IO_URING, 1, ctx->args[1]);
+}

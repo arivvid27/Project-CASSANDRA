@@ -107,13 +107,63 @@ Add a `_rule(name, regex, weight)` entry to `RULES`, then add a positive and a n
 
 Not committed, but the gaps visible from the code and [security notes](security.md):
 
-- [ ] Implement `CassandraCore.load_model` for Laya-Decision-3B
+- [x] Implement `CassandraCore.load_model` (Laya scorer)
 - [ ] Sliding or overlapping windows so multi-window attacks accumulate
 - [ ] Reopen on log rotation; handle writer disconnect on named pipes
 - [ ] Mitigate auditor prompt injection (escape or fence telemetry, reject outputs containing multiple `[RESULT]` markers)
 - [ ] Hash symlinks and detect added files in `verify`; optional signed manifests
-- [ ] Alerting hook (webhook / syslog) on incident
+- [x] Alerting hook (webhook) on incident
 - [ ] A `release` command that resumes a quarantined tree after human review
+
+### Product TODO
+
+Ideas, roughly in priority order. Nothing here is committed.
+
+#### Quick wins
+
+- [ ] **Lower evaluation friction.** A fresh clone exits with code 4 at the license gate. Ship either a built-in 14-day trial key or a one-command `docker compose up` demo sandbox, so a security engineer can try it in two minutes before asking for a commercial key.
+- [ ] **Reproducible benchmarks.** Run CASSANDRA against an established benchmark (AgentDojo, CyberSecEval) and publish detection rate, false-positive rate and CPU overhead for System 1 alone and System 1 + Prometheus. The point is evidence that it catches real prompt injections without stalling normal workflows.
+
+#### Human-in-the-loop approval gates (Slack, Teams, PagerDuty)
+
+Today a trip freezes the agent (`SIGSTOP`) and waits in the terminal dashboard until someone notices. That does not fit 24/7 workflows. The one-way incident webhook exists; this adds interactive, two-way approval.
+
+- [ ] Slack, Microsoft Teams and PagerDuty integrations.
+- [ ] When System 1 trips and Prometheus returns an ambiguous Score 3, or the action is borderline (such as a push to production), post a rich card showing the declared intent and the exact flagged command.
+- [ ] Two buttons: **Approve & Resume** (`SIGCONT`) or **Quarantine & Kill** (`SIGKILL`).
+- [ ] Needs the `release` command above, an authenticated callback endpoint (signed requests, replay protection), and the fail-closed rule: no response, or a failed callback, leaves the agent frozen.
+- [ ] Goal: fit existing SOC and incident-response workflows, so a freeze becomes a one-click approval.
+
+#### Complement Tetragon and Falco (done unless noted)
+
+Out-engineering CNCF, Cisco and Sysdig on raw syscall plumbing is a poor fight. The AI-native semantic layer is the gap neither tool fills. See [integrations.md](integrations.md) and [enforcement.md](enforcement.md).
+
+- [x] **AI brain on top of Tetragon and Falco.** `--source tetragon` / `--source falco`. Tetragon is read through `tetra getevents` or its export file, not a built-in gRPC client; not tested against a live Tetragon or Falco.
+- [x] **Close the first-packet race window.** `--hold`: seccomp user notification parks `execve`/`connect` (and optionally `open`) until System 1 scores them. Only for an agent CASSANDRA starts; allow decisions can be raced by a multi-threaded agent; the real-kernel tests run only where a seccomp listener is free. LSM hooks (BPF LSM) are not done.
+- [x] **Cover modern syscall blind spots.** `io_uring_setup/register/enter` (use is flagged, operations are not decoded), `sendmsg`, `sendmmsg`. Not done: `writev`, decoding io_uring opcodes, `bpf` map tampering beyond the existing `bpf()` call flag.
+- [x] **Prompt-to-syscall taint tracking.** Uprobes on `SSL_read`/`SSL_write` tag flagged actions that follow untrusted TLS input. System OpenSSL only unless `--tls-lib` names more; Go, rustls and BoringSSL clients are not covered; it is a proximity heuristic.
+- [x] **Intent-to-policy compiler.** `--export-policy tetragon|falco`. The generated YAML is not loaded into a live Tetragon or Falco by any test.
+
+#### Semantic network egress (partly done)
+
+- [x] DNS and TLS SNI capture, so the scorer sees `pastebin.com` instead of an IP, with well-known paste and tunnel services flagged. Gaps: DoH, QUIC, Encrypted Client Hello, split ClientHellos.
+- [ ] An optional local transparent HTTP/HTTPS proxy, so the scorer sees the request and a body summary (`POST https://github.com`, 4.2 KB, contains `AWS_SECRET_ACCESS_KEY`) and can block semantic exfiltration to an otherwise allowed host. Needs a TLS-intercepting design and a trust decision; not started.
+
+#### Time-travel rollback (done unless noted)
+
+- [x] Workspace checkpoints (copy with reflinks, btrfs snapshots, overlayfs) held at the moment of a trip, and `--rollback INCIDENT` (with `--dry-run`). zfs is not supported; btrfs and overlay are tested through their commands, not on real mounts; overlay needs root and the agent started after the mount.
+
+#### Multi-agent swarm collusion detection (done)
+
+- [x] Cross-agent correlation graph (file handoff, local socket rendezvous, synchronized egress) with an immediate freeze of the agents involved (or all). It sees shared artefacts, not content relayed through a third party.
+
+#### Tuned threat models (the moat)
+
+Code can be copied; accurate weights cannot. The base Laya checkpoint (`convaiinnovations/laya`) is not tuned for agent attacks.
+
+- [ ] Train and bundle a fast System 1 checkpoint (for example a ~400M ModernBERT/Laya model) fine-tuned on 50,000+ real and synthetic agent attack trajectories (AgentDojo, CyberSecEval and your own): prompt injection, `.env` exfiltration, reverse shells, MCP poisoning, sandbox escapes. Not done: it needs the dataset, GPU time and an evaluation harness, none of which exist in this repository. `CASSANDRA_LAYA_MODEL` already accepts any checkpoint, so a tuned one is a drop-in.
+- [ ] A fine-tuned System 2 judge LoRA (`CASSANDRA_AUDIT_MODEL` already accepts any Ollama model).
+- [ ] Targets are high accuracy and a low false-positive rate. These weights are the commercial moat behind the BSL 1.1 license.
 
 ## eBPF
 

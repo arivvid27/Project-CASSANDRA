@@ -134,6 +134,25 @@ shell line. They skip cleanly (with the reason) when the helper is not built or 
 and have not been run on a real kernel by their author; if one fails, the failure message prints the
 collected lines and the workload's stderr.
 
+`tests/test_ebpf_inspection.py` adds, always: rendering of DNS/SNI names (including a hostile name that tries to forge a
+line), io_uring lines and the taint annotation (cause before effect, 60-second window, benign actions untouched); and,
+with a runnable helper: DNS queries read from `sendto`, a connected-socket `send` and `sendmsg`; the SNI of a **real
+OpenSSL ClientHello**; `io_uring_setup/register/enter` and `sendmsg`; a **real TLS exchange** whose `SSL_read` taints a
+following credential read; and `payload off`. The matrix now covers the six newer probes too (`write`, `sendmsg`,
+`sendmmsg`, `io_uring_*`).
+
+Other new automated suites (all unprivileged): `tests/test_swarm.py` (collusion graph and the forced-trip path),
+`tests/test_sources.py` (Tetragon/Falco translation and a fake sensor), `tests/test_policy.py` (generated policies parsed
+as YAML, escaping, refusal after an incident), `tests/test_snapshot.py` (checkpoint, hold, rollback, dry run, forged
+mtimes, overlay and btrfs through their commands), `tests/test_hold.py` (below), `tests/test_integrations_cli.py` (main()
+end to end, including a clean profiling run and a breach followed by `--rollback`).
+
+`tests/test_hold.py` checks the seccomp filter program with a small BPF interpreter (including foreign-ABI and x32 kills),
+decodes real syscall arguments from this process's memory, and runs the supervisor against a fake kernel. Its six
+real-kernel tests (a flagged `execve` and `connect` refused with `EPERM`, a slow or crashing scorer failing closed, children
+inheriting the filter) need a kernel that grants a seccomp listener; they skip under WSL2, which holds the only
+listener itself. **They have not been run by the author**; CI is where they run.
+
 ### By hand: one workload, every probe
 
 `tests/ebpf_workload.py` performs one harmless action per probe (most are *allowed to fail*: the
@@ -170,8 +189,9 @@ Every way eBPF is used, and how to see each:
 ### Not covered (be honest about it)
 
 Kubernetes (cgroup tracking is tested on a plain host only), non-x86_64/aarch64 syscall numbers in the
-workload (those steps are omitted), kernels other than 6.18 WSL2, and everything listed under
-"Not seen" in [ebpf.md](ebpf.md).
+workload (those steps are omitted), kernels other than 6.18 WSL2 (the CI runner's newer kernel currently fails the
+fork-following tests; see the open CI issue), real btrfs and overlayfs mounts, a live Tetragon or Falco, a
+Node.js or statically linked OpenSSL client for TLS taint, and everything listed under "Not seen" in [ebpf.md](ebpf.md).
 
 
 ## 3. Daemon mode and deployment

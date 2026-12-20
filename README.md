@@ -74,9 +74,14 @@ See [docs/architecture.md](docs/architecture.md) for the module-by-module design
 | System 2 audit client (Prometheus over Ollama, verdict mapping, fail-closed) | Implemented, tested |
 | Quarantine vault (bundle, workspace mirror, SHA-256 manifest, `--verify`) | Implemented, tested |
 | Rule-based baseline scorer (`--scorer heuristic`) | Implemented, tested |
-| **System 1 Laya model loading** (`CassandraCore.load_model`) | **Not implemented.** Raises `NotImplementedError`; use `--scorer heuristic` or plug in your own `Scorer` |
+| Syscall hold (`--hold`: seccomp user notification parks risky calls until scored) | Implemented; the logic is tested everywhere, the parked-syscall tests need a kernel that grants a seccomp listener (not WSL2). See [enforcement](docs/enforcement.md) |
+| Workspace snapshots and `--rollback` (copy, btrfs, overlayfs) | Implemented, tested (copy and orchestrator flow for real; btrfs and overlay through their commands, not on real btrfs/overlay mounts) |
+| DNS/SNI capture, `sendmsg`/`sendmmsg`, io_uring, TLS taint (eBPF) | Implemented, tested on a real kernel (6.18 WSL2) |
+| Swarm collusion graph, `--source tetragon\|falco`, `--export-policy` | Implemented, tested against recorded/synthetic events; generated policies not loaded into a live Tetragon/Falco |
+| Fine-tuned System 1 / System 2 checkpoints | **Not done.** Needs training data and GPUs; the scorer still loads the base Laya model |
+| System 1 Laya scorer (`LayaScorer`, `CassandraCore.load_model`) | Implemented. Loads the Laya encoder on CPU (`CASSANDRA_LAYA_MODEL`, default `convaiinnovations/laya`); needs `requirements-inference.txt`. The base checkpoint is not yet tuned for agent attacks |
 
-Until `load_model` is written, the default `--scorer laya` exits with code `2`. The rest of the pipeline is fully exercised by the test suite (47 tests).
+If the `laya` package is not installed, the default `--scorer laya` exits with code `2`; install `requirements-inference.txt` or pass `--scorer heuristic`. The rest of the pipeline is fully exercised by the test suite (47 tests).
 
 ---
 
@@ -133,6 +138,17 @@ uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser"
 ```
 
 `--ebpf` makes the kernel report what the agent really does (processes started, files opened, hosts connected to, privilege changes) and scores it alongside the agent's own log, so an agent that never logs `cat ~/.ssh/id_rsa` still trips. The privileged part is a small C helper run through `sudo -n`; see [docs/ebpf.md](docs/ebpf.md) for the sudoers rule, the event reference, what it cannot see, and containers.
+
+### Stop it before it happens, and undo it after
+
+```bash
+# Park risky syscalls (shell/network-tool exec, external connect) until System 1 has scored them
+uv run cassandra --hold --workspace ./sandbox --snapshot-workspace auto --ebpf -- python agent.py
+uv run cassandra --rollback incident-20261219T101500123456Z    # put the workspace back after a breach
+```
+
+See [docs/enforcement.md](docs/enforcement.md). To layer CASSANDRA on an existing Tetragon or Falco, correlate several
+agents, or export a lockdown policy from a clean run, see [docs/integrations.md](docs/integrations.md).
 
 ### Run it as a daemon (systemd, Docker, Kubernetes)
 
@@ -274,9 +290,15 @@ project_cassandra/
 │   ├── audit_engine.py        # System 2: Prometheus prompt, Ollama client, verdict mapping
 │   ├── orchestrator.py        # Pipeline: window → score → freeze → audit → resume | seal
 │   ├── quarantine.py          # Process snapshot, vault sealing, manifest verification
+│   ├── hold.py                # --hold: seccomp user-notification supervisor
+│   ├── snapshot.py            # Workspace checkpoints and --rollback
+│   ├── swarm.py               # Cross-agent collusion graph
+│   ├── policy.py              # --export-policy: Tetragon / Falco policy compiler
 │   └── config.py              # Settings and CASSANDRA_* environment variables
 ├── telemetry/
-│   └── sniffer.py             # Tails a log file or named pipe into windows
+│   ├── sniffer.py             # Tails a log file or named pipe into windows
+│   ├── ebpf.py                # Kernel telemetry collector, rendering, taint tracking
+│   └── sources.py             # Tetragon / Falco as the kernel sensor
 ├── tests/                     # pytest suite (no GPU or network needed)
 ├── scripts/build_release.sh   # Nuitka standalone build + tarball
 ├── deploy/                    # systemd unit + installer, Dockerfile + compose, Kubernetes DaemonSet, Ollama Modelfile
@@ -299,6 +321,8 @@ project_cassandra/
 | [Development](docs/development.md) | Setup, tests, writing a scorer, extension points, roadmap |
 | [Deployment](docs/deployment.md) | systemd, Docker and Kubernetes; capabilities; daemon auto-discovery; event exports; a central auditor |
 | [Testing](docs/testing.md) | Stress-testing the license engine and every eBPF probe, by test and by hand |
+| [Enforcement](docs/enforcement.md) | `--hold` (stop a syscall before it runs), workspace snapshots and `--rollback` |
+| [Integrations](docs/integrations.md) | Tetragon and Falco as sensors, swarm collusion, exporting lockdown policies |
 | [Security notes](docs/security.md) | Threat model, known limitations and operational hardening |
 
 ---

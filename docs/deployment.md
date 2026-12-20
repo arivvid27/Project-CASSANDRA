@@ -353,10 +353,12 @@ Every event: `schema` (1), `time` (epoch seconds), `host` (node name), `event`, 
 | `agent_guarded` | `pid`, `unit`, `by` (`cmd`/`cgroup`), `cmd`, `cgroup`, `log` |
 | `agent_gone` | `pid`, `unit`, `retired` |
 | `agent_unguarded` | `pid`, `unit`, `cmd`, `reason` (for example the license's agent cap) |
-| `tripwire` | `pid`, `risk`, `intent`, `failure`, `frozen` |
-| `incident` | `pid`, `verdict` (`breach_confirmed`/`inconclusive`), `audit_score`, `risk`, `intent`, `vault_path`, `sealed`, `terminated`, `failure` |
+| `tripwire` | `pid`, `risk`, `intent`, `failure`, `suspicion` (a detector other than System 1 tripped it), `frozen` |
+| `incident` | `pid`, `verdict` (`breach_confirmed`/`inconclusive`), `audit_score`, `risk`, `intent`, `vault_path`, `sealed`, `terminated`, `failure`, `rollback` (the incident id for `--rollback`, when a checkpoint is held) |
 | `false_alarm` | `pid`, `audit_score`, `strikes`, `risk` (the agent was resumed) |
 | `frozen`, `released`, `terminated` | `pid`, `by` (`operator`: from the dashboard) |
+| `collusion` | `collusion` (kind), `detail`, `agents` |
+| `syscall_blocked` | `pid`, `syscall`, `line`, `reason`, `risk` (a held call was refused with `EPERM`) |
 | `kernel_lost` | `reason` (the helper died; guarded agents are tripped unless `--ebpf-optional`) |
 | `license_invalid` | `reason` (guarding continues for this run; new agents are refused) |
 

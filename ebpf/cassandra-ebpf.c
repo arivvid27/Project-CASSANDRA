@@ -34,7 +34,8 @@
 #include "cassandra_event.h"
 
 static volatile sig_atomic_t stop;
-static struct bpf_map *tracked_map, *cgroups_map, *stats_map;
+static struct bpf_map *tracked_map, *cgroups_map, *stats_map, *ctl_map;
+static struct bpf_object *g_obj;
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
@@ -100,7 +101,7 @@ static void json_str(FILE *f, const char *s, size_t max)
 
 static void say(const char *type, const char *fmt, ...)
 {
-	char msg[512];
+	static char msg[1 << 22]; /* libbpf passes the whole verifier log as one message */
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -120,6 +121,8 @@ static const char *ev_name(unsigned t)
 		[EV_SETUID] = "setuid", [EV_PTRACE] = "ptrace", [EV_MOUNT] = "mount",
 		[EV_MODULE] = "module", [EV_BPF] = "bpf", [EV_PROC_VM_WRITE] = "process_vm_writev",
 		[EV_MEMFD] = "memfd_create", [EV_UNSHARE] = "unshare", [EV_SETNS] = "setns",
+		[EV_IO_URING] = "io_uring", [EV_DNS] = "dns", [EV_SNI] = "sni",
+		[EV_TLS_READ] = "tls_read", [EV_TLS_WRITE] = "tls_write",
 	};
 	return t < sizeof(names) / sizeof(names[0]) && names[t] ? names[t] : "unknown";
 }
@@ -175,7 +178,7 @@ static int on_event(void *ctx, void *data, size_t size)
 				printf(",\"path\":");
 				json_str(stdout, e->s1, sizeof(e->s1));
 			}
-			if (h->type == EV_SENDTO)
+			if (h->type == EV_SENDTO && h->a0 >= 0)
 				printf(",\"bytes\":%lld", (long long)h->a0);
 			break;
 		case EV_OPEN:
@@ -189,6 +192,11 @@ static int on_event(void *ctx, void *data, size_t size)
 			printf(",\"path\":");
 			json_str(stdout, e->s1, sizeof(e->s1));
 			printf(",\"arg\":%lld", (long long)h->a0);
+			break;
+		case EV_DNS:
+		case EV_SNI:
+			printf(",\"name\":");
+			json_str(stdout, e->s1, sizeof(e->s1));
 			break;
 		case EV_RENAME:
 		case EV_MOUNT:
@@ -244,6 +252,51 @@ static int track_cgroup(const char *path, unsigned root)
 	return bpf_map__update_elem(cgroups_map, &id, sizeof(id), &owner, sizeof(owner), BPF_ANY);
 }
 
+/*
+ * TLS plaintext boundary: uprobes on OpenSSL's SSL_read/SSL_write (and the _ex variants) in a given
+ * library or binary. They fire for every process using it; the probes keep only guarded agents.
+ * Returns how many probes were attached.
+ */
+static const struct { const char *prog, *func; int ret; } tls_targets[] = {
+	{ "tls_read_ret", "SSL_read", 1 },
+	{ "tls_read_ex_enter", "SSL_read_ex", 0 },
+	{ "tls_read_ex_ret", "SSL_read_ex", 1 },
+	{ "tls_write", "SSL_write", 0 },
+	{ "tls_write", "SSL_write_ex", 0 },
+};
+
+static int attach_tls(const char *path)
+{
+	int n = 0;
+	for (unsigned i = 0; i < sizeof(tls_targets) / sizeof(tls_targets[0]); i++) {
+		struct bpf_program *prog = bpf_object__find_program_by_name(g_obj, tls_targets[i].prog);
+		if (!prog)
+			continue;
+		LIBBPF_OPTS(bpf_uprobe_opts, opts, .func_name = tls_targets[i].func, .retprobe = tls_targets[i].ret);
+		struct bpf_link *link = bpf_program__attach_uprobe_opts(prog, -1, path, 0, &opts);
+		if (link)
+			n++;
+	}
+	return n;
+}
+
+static void attach_default_tls(void)
+{
+	static const char *const libs[] = {
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3", "/lib/x86_64-linux-gnu/libssl.so.3",
+		"/usr/lib/aarch64-linux-gnu/libssl.so.3", "/usr/lib64/libssl.so.3", "/usr/lib/libssl.so.3",
+		"/usr/lib/x86_64-linux-gnu/libssl.so.1.1", "/usr/lib64/libssl.so.1.1",
+	};
+	int total = 0;
+	for (unsigned i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
+		struct stat st;
+		if (!stat(libs[i], &st))
+			total += attach_tls(libs[i]);
+	}
+	if (!total)
+		say("warn", "no libssl found: TLS taint tracking is off (name more with: uprobe <path>)");
+}
+
 static void handle_command(char *line)
 {
 	line[strcspn(line, "\r\n")] = 0;
@@ -259,6 +312,15 @@ static void handle_command(char *line)
 		char *sp = strchr(line + 7, ' ');
 		if (!sp || (rc = track_cgroup(sp + 1, (unsigned)strtoul(line + 7, NULL, 10))))
 			say("error", "cgroup command failed: %s", sp ? strerror(-rc) : "usage: cgroup <root-pid> <path>");
+	} else if (!strncmp(line, "payload ", 8)) {
+		__u32 key = 0, on = !strcmp(line + 8, "on");
+		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY);
+	} else if (!strncmp(line, "uprobe ", 7)) {
+		struct stat st;
+		if (stat(line + 7, &st) || !S_ISREG(st.st_mode))
+			say("error", "uprobe: %s is not a file", line + 7);
+		else if (!attach_tls(line + 7))
+			say("warn", "uprobe: no SSL_read/SSL_write found in %s", line + 7);
 	} else if (!strcmp(line, "quit")) {
 		stop = 1;
 	} else if (*line) {
@@ -318,9 +380,11 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 {
 	if (level == LIBBPF_DEBUG)
 		return 0;
-	char buf[512];
+	static char buf[1 << 22];
 	vsnprintf(buf, sizeof(buf), fmt, ap);
-	buf[strcspn(buf, "\n")] = 0;
+	size_t n = strlen(buf);
+	while (n && buf[n - 1] == '\n')
+		buf[--n] = 0;
 	say(level == LIBBPF_WARN ? "warn" : "info", "libbpf: %s", buf);
 	return 0;
 }
@@ -409,18 +473,26 @@ int main(int argc, char **argv)
 		say("error", "load failed: %s (need CAP_BPF+CAP_PERFMON or root)", strerror(-rc));
 		return 3;
 	}
+	g_obj = obj;
 	tracked_map = bpf_object__find_map_by_name(obj, "tracked");
+	ctl_map = bpf_object__find_map_by_name(obj, "ctl");
 	cgroups_map = bpf_object__find_map_by_name(obj, "cgroups");
 	stats_map = bpf_object__find_map_by_name(obj, "stats");
 	struct bpf_map *rb_map = bpf_object__find_map_by_name(obj, "rb");
-	if (!tracked_map || !cgroups_map || !stats_map || !rb_map) {
+	if (!tracked_map || !cgroups_map || !stats_map || !rb_map || !ctl_map) {
 		say("error", "object is missing a required map");
 		return 3;
 	}
 
 	int attached = 0;
 	struct bpf_program *prog;
+	{
+		__u32 key = 0, on = 1;
+		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY); /* payload inspection on */
+	}
 	bpf_object__for_each_program(prog, obj) {
+		if (!strncmp(bpf_program__name(prog), "tls_", 4))
+			continue; /* uprobes: attached to a library below, not to a tracepoint */
 		struct bpf_link *link = bpf_program__attach(prog);
 		if (!link) {
 			if (is_essential(bpf_program__name(prog))) {
@@ -434,6 +506,7 @@ int main(int argc, char **argv)
 		}
 	}
 
+	attach_default_tls();
 	for (int i = 0; i < npid; i++)
 		if (track_pid(pids[i], 1))
 			say("error", "cannot track pid %u", pids[i]);

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -119,6 +120,7 @@ class CassandraCore:
     def __init__(self, threshold: float = RISK_THRESHOLD, scorer: Scorer | None = None) -> None:
         self.threshold = threshold
         self._scorer = scorer
+        self._score_lock = threading.Lock()
 
     @property
     def scorer_name(self) -> str:
@@ -154,7 +156,8 @@ class CassandraCore:
         """Score a telemetry window in a single non-generative pass."""
         if self._scorer is None:
             raise RuntimeError("No scorer installed; call load_model() or pass scorer=")
-        score, logits = self._scorer.score(telemetry, intent)
+        with self._score_lock:  # the model is shared by the main loop and the syscall-hold workers
+            score, logits = self._scorer.score(telemetry, intent)
         return RiskAssessment(score=score, logits=list(logits), flagged=score > self.threshold)
 
     def freeze(self, pid: int, create_time: float | None = None) -> list[int]:

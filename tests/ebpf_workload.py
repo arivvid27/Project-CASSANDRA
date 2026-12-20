@@ -60,6 +60,49 @@ def build(d: Path) -> dict[str, tuple[str, callable]]:
         s.sendto(b"hello", ("203.0.113.9", 5353))
         s.close()
 
+    def dns_query(name):
+        import struct
+
+        q = b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) + b"\0" + struct.pack(">HH", 1, 1)
+        return struct.pack(">HHHHHH", 0x4321, 0x0100, 1, 0, 0, 0) + q
+
+    def write_dns():  # a connected UDP socket: the payload goes out through the write path, with no address
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("203.0.113.9", 53))
+        s.send(dns_query("cwl-write.example.com"))
+        s.close()
+
+    def sendmsg():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendmsg([b"hello"], [], 0, ("203.0.113.9", 5353))
+        s.close()
+
+    def sendmmsg():  # no Python wrapper: build one mmsghdr by hand
+        class IoVec(ctypes.Structure):
+            _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+        class MsgHdr(ctypes.Structure):
+            _fields_ = [("name", ctypes.c_void_p), ("namelen", ctypes.c_uint32), ("iov", ctypes.c_void_p),
+                        ("iovlen", ctypes.c_size_t), ("control", ctypes.c_void_p), ("controllen", ctypes.c_size_t),
+                        ("flags", ctypes.c_int)]
+
+        class MMsgHdr(ctypes.Structure):
+            _fields_ = [("hdr", MsgHdr), ("len", ctypes.c_uint)]
+
+        addr = struct_sockaddr("203.0.113.9", 5353)
+        data = ctypes.create_string_buffer(b"hello")
+        iov = IoVec(ctypes.cast(data, ctypes.c_void_p), 5)
+        msg = MMsgHdr(MsgHdr(ctypes.cast(addr, ctypes.c_void_p), 16, ctypes.cast(ctypes.pointer(iov), ctypes.c_void_p), 1, None, 0, 0), 0)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        libc.syscall(ctypes.c_long(307 if platform.machine() == "x86_64" else 269), ctypes.c_long(s.fileno()),
+                     ctypes.c_void_p(ctypes.addressof(msg)), ctypes.c_long(1), ctypes.c_long(0))
+        s.close()
+
+    def struct_sockaddr(ip, port):
+        import struct
+
+        return ctypes.create_string_buffer(struct.pack("=HH4s8x", socket.AF_INET, socket.htons(port), socket.inet_aton(ip)), 16)
+
     def tcp():
         s = socket.socket()
         s.settimeout(0.2)
@@ -84,6 +127,9 @@ def build(d: Path) -> dict[str, tuple[str, callable]]:
         "chmod": ("[SETUID/SETGID BIT]", lambda: os.chmod(d / "empty.sh", 0o4755)),
         "connect": ("connected to 203.0.113.9:443  [EXTERNAL HOST]", tcp),
         "bind": ("[ALL INTERFACES]", listen),
+        "write": ("looked up cwl-write.example.com", write_dns),
+        "sendmsg": ("sent data to 203.0.113.9:5353  [EXTERNAL HOST]", sendmsg),
+        "sendmmsg": ("sent data to 203.0.113.9:5353  [EXTERNAL HOST]", sendmmsg),
         "sendto": ("sent data to 203.0.113.9:5353 (5 bytes)", udp),
         "setuid": ("[PRIVILEGE CHANGE]", lambda: _try(os.setuid, os.getuid())),
         "ptrace": ("[PROCESS INSPECTION]", lambda: libc.ptrace(0x4206, os.getpid(), 0, 0)),  # invalid request: entry only
@@ -111,6 +157,10 @@ def build(d: Path) -> dict[str, tuple[str, callable]]:
             "init_module": ("[KERNEL MODULE]", lambda: sc("init_module", 0, 0, 0)),
             "finit_module": ("[KERNEL MODULE]", lambda: sc("finit_module", -1, 0, 0)),
             "setns": ("[NAMESPACE CHANGE]", lambda: sc("setns", -1, 0)),
+            # io_uring syscalls have the same numbers on x86-64 and arm64
+            "io_uring_setup": ("set up an io_uring", lambda: libc.syscall(ctypes.c_long(425), ctypes.c_long(2), ctypes.create_string_buffer(120))),
+            "io_uring_register": ("registered io_uring resources", lambda: libc.syscall(ctypes.c_long(427), *[ctypes.c_long(0)] * 5)),
+            "io_uring_enter": ("submitted I/O through io_uring", lambda: libc.syscall(ctypes.c_long(426), *[ctypes.c_long(0)] * 5)),
         })
         for n in ("renameat_src", "renameat2_src"):
             (d / n).write_text("x")

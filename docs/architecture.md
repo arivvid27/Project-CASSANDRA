@@ -59,7 +59,8 @@ System 1 plus the containment gate.
 - **`evaluate`** wraps the scorer and sets `flagged = score > threshold`. The comparison is *strictly* greater, so a score exactly at the threshold does not trip.
 - **`freeze(pid)`** sends `SIGSTOP` to the parent first, and only then enumerates and stops its descendants. Stopping the parent first prevents it from forking new children during enumeration. It refuses to stop CASSANDRA's own PID.
 - **`resume(pid)`** sends `SIGCONT` to the parent and all descendants.
-- **`load_model()`** is the planned place to load Laya-Decision-3B onto the CPU and install it as the scorer. It is **not implemented yet** and raises `NotImplementedError`.
+- **`LayaScorer`** is the CPU-only System 1 scorer. It builds a prompt from the declared intent and the observed telemetry and asks Laya's typed-decision encoder for P(policy drift).
+- **`load_model()`** loads the Laya checkpoint (`CASSANDRA_LAYA_MODEL`, default `convaiinnovations/laya`) onto the CPU and installs `LayaScorer`. It raises `RuntimeError` if the `laya` package is missing.
 
 ### `core/heuristics.py`: `HeuristicScorer`
 
@@ -112,6 +113,18 @@ Argument parsing and wiring. Also hosts `--verify`.
 
 With `--ebpf`, `telemetry/ebpf.py` runs the privileged `ebpf/cassandra-ebpf` helper and turns its kernel events into extra telemetry windows for System 1: kernel-only windows, and agent-log windows with recent kernel lines attached. See [ebpf.md](ebpf.md) for the data flow, event format and limits.
 
+
+## Enforcement, correlation and integrations
+
+- `core/hold.py` starts an agent under a seccomp user-notification filter and answers each parked syscall through
+  System 1 (`--hold`). See [enforcement.md](enforcement.md).
+- `core/snapshot.py` keeps clean workspace checkpoints (copy, btrfs, overlayfs) and implements `--rollback`. The
+  orchestrator pins the latest checkpoint when an agent trips and records it against the sealed incident.
+- `core/swarm.py` (`CollusionGraph`) correlates the kernel events of all agents; a finding becomes a
+  `TelemetryEvent` with a `suspicion`, which trips the gate without the scorer and still goes to System 2.
+- `telemetry/sources.py` translates Tetragon and Falco JSON into the helper's event shape (`--source`).
+- `core/policy.py` records a clean run and writes a Tetragon `TracingPolicy` or Falco rules (`--export-policy`).
+  See [integrations.md](integrations.md).
 
 ## Daemon mode
 
