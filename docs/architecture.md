@@ -113,6 +113,13 @@ Argument parsing and wiring. Also hosts `--verify`.
 
 With `--ebpf`, `telemetry/ebpf.py` runs the privileged `ebpf/cassandra-ebpf` helper and turns its kernel events into extra telemetry windows for System 1: kernel-only windows, and agent-log windows with recent kernel lines attached. See [ebpf.md](ebpf.md) for the data flow, event format and limits.
 
+The helper loads two BPF objects that share one ring buffer and one set of maps:
+
+- `ebpf/cassandra.bpf.c`: portable syscall-tracepoint probes (processes, files, network, DNS/SNI, io_uring, TLS taint, privilege and evasion syscalls). They read arguments from user memory at syscall entry and only observe.
+- `ebpf/cassandra-hard.bpf.c` (the *hard layer*, optional): `fmod_ret`/`kprobe` hooks on `security_file_open`, `security_socket_connect` and `commit_creds`. These run after the kernel has resolved its arguments, so paths are resolved, cannot be swapped after the probe read them, and include opens made through io_uring. With `--ebpf-enforce` they also act: a deny-list hit returns `EACCES` and sends `SIGSTOP` to the process inside the call. When the hard layer is attached, the tracepoint `open`/`connect` probes stand down so each call is reported once; a failed open (which never reaches `security_file_open`) is still reported by a parked-event/exit-probe pair.
+
+A kernel-side refusal is also fed to the orchestrator as a forced trip (`suspicion="kernel refused ..."`), so the tree is frozen and audited whatever System 1 scored. See [ebpf.md](ebpf.md#the-hard-layer).
+
 
 ## Enforcement, correlation and integrations
 

@@ -4,6 +4,14 @@ CASSANDRA's strength is the layer neither Tetragon nor Falco has: judging whethe
 *does* matches what it was *asked* to do, then freezing it and sealing the evidence. These features let
 you add that layer to a sensor you already run, and hand back deterministic policy.
 
+CASSANDRA's own helper borrows Tetragon's central technique: its optional [hard layer](ebpf.md#the-hard-layer)
+hooks the kernel's `security_*` functions, so the paths and addresses it reports are the ones the kernel
+resolved, which no symlink, relative path, swap-after-read race or io_uring open can hide, and it can refuse a
+deny list in the kernel. It is much smaller than Tetragon (three hooks, one trie, no Kubernetes identity, no
+TracingPolicy language). Use `--ebpf` when you want one self-contained binary; use `--source tetragon` when
+you already run Tetragon, need its policy language or pod-aware events, or want enforcement beyond a path
+deny list. The two can run side by side.
+
 ## Using Tetragon or Falco as the kernel sensor (`--source`)
 
 ```bash

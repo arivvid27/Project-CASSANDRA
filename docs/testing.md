@@ -1,13 +1,18 @@
 # Testing guide
 
-Two parts: the **license engine** (valid, free, expired, tampered, missing, wrong machine, trial) and
-**eBPF** (every probe, every way it is used). Each has an automated suite and a by-hand walkthrough.
+Three parts: the **license engine** (valid, free, expired, tampered, missing, wrong machine, trial, and the
+open mode that applies when there is no valid license), **eBPF** (every probe, every way it is used) and the
+**hard layer** (kernel-resolved paths and in-kernel enforcement). Each has an automated suite and a by-hand
+walkthrough.
 
 ```bash
 .venv/bin/python -m pytest                       # everything that needs no privileges (≈1 min)
 .venv/bin/python -m pytest tests/test_license_stress.py -v
-sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf_matrix.py -v   # real kernel
+sudo env PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider tests/test_ebpf_matrix.py tests/test_ebpf_hard.py -v   # real kernel
 ```
+
+The test suite sets `CASSANDRA_REQUIRE_LICENSE=1` (in `tests/conftest.py`), so everything in section 1 exercises the
+strict gate. The product itself defaults to open mode; `tests/test_open_mode.py` turns the flag off and checks that.
 
 ## 1. The license engine
 
@@ -35,10 +40,17 @@ key: it copies the code to a temp directory, runs `license_gen.py keygen --insta
 |---|---|
 | valid / free institutional, `--license-info` | exit 0 |
 | expired, tampered, garbage, missing, other machine | exit 4 with the reason |
-| guarding with an expired, tampered or missing license | exit 4 and the lock screen (or its plain text without a terminal) |
+| guarding with an expired, tampered or missing license, **with `CASSANDRA_REQUIRE_LICENSE=1`** | exit 4 and the lock screen (or its plain text without a terminal) |
+| the same without that variable | runs in open mode (`--license-info` prints `OPEN (...)`, exit 0) |
 | `--ebpf` or `--init-vault` without that feature | exit 4 naming the feature |
 | `--verify`, `--verify-chain`, `--machine-id` with no license | still work (evidence is never held hostage) |
 | a trial after its records are corrupted | exit 4, "altered" |
+
+### Open mode: `tests/test_open_mode.py`
+
+No license file, a garbage file and an expired license each give a valid open status with every feature and no
+agent cap; a valid license is still honoured (its cap and feature list apply); `CASSANDRA_REQUIRE_LICENSE=1`
+restores the refusal; `--license-info` and the CLI gate pass with no license.
 
 ### By hand
 
@@ -130,9 +142,29 @@ for a few hours each day; they now use UTC.
 
 Run the privileged ones with the command at the top of this page, or after `sudo -v` in the same
 shell line. They skip cleanly (with the reason) when the helper is not built or not runnable.
-`test_cgroup_tracking...` and the burst/redaction/hostile-name tests were written without root access
-and have not been run on a real kernel by their author; if one fails, the failure message prints the
-collected lines and the workload's stderr.
+The whole matrix passes as root on Linux 6.18 (WSL2), with the hard layer attached (it supersedes the tracepoint
+`open`/`connect` probes; failed opens are still reported). On other kernels, if one fails, the failure message
+prints the collected lines and the workload's stderr.
+
+### The hard layer: `tests/test_ebpf_hard.py`
+
+Rendering, helper commands (`deny`, `allow`, `enforce`; paths that could inject a command are refused) and CLI
+wiring run unprivileged. With root the file loads the real objects and checks:
+
+| Test | What it proves |
+|---|---|
+| `test_hard_layer_loads_and_reports` | the verifier accepts the object and at least 3 hard probes attach (`ready` reports `hard`) |
+| `test_open_through_a_symlink_is_reported_with_its_resolved_path` | the event carries the real file, not the symlink the agent used |
+| `test_failed_open_attempts_are_still_reported` | an open of a missing file (never reaches `security_file_open`) is reported once, with its errno |
+| `test_a_successful_open_is_reported_exactly_once` | the parked tracepoint event is claimed by the hard hook, no duplicate |
+| `test_enforcement_refuses_the_open_and_stops_the_process` | a denied path gives `EACCES` and the process never reads it |
+| `test_without_enforce_a_deny_hit_is_reported_but_allowed` | dry run: reported, not refused |
+| `test_open_through_io_uring_is_seen` / `..._is_refused_when_denied` | an `IORING_OP_OPENAT` (no `open` syscall) is seen by the hard layer and, when denied, the process is `SIGSTOP`ped before it can use the result (`tests/io_uring_open.c`; skipped without gcc or io_uring) |
+| `test_exec_of_a_denied_binary_is_refused_and_stopped` | a symlinked alias of a denied binary is refused and reported under the real path |
+
+By hand: `sudo ebpf/build/cassandra-ebpf --pid $$`, then type `deny open /tmp/secret`, `enforce on`, and in the
+tracked shell `cat /tmp/secret` (it fails with `Permission denied` and the shell is stopped; resume it from
+another terminal with `kill -CONT <pid>`). Type `enforce off` to go back to observing.
 
 `tests/test_ebpf_inspection.py` adds, always: rendering of DNS/SNI names (including a hostile name that tries to forge a
 line), io_uring lines and the taint annotation (cause before effect, 60-second window, benign actions untouched); and,

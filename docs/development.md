@@ -37,6 +37,8 @@ Everything runs offline and without a GPU:
 | `tests/test_discovery.py`, `tests/test_export.py`, `tests/test_privs.py`, `tests/test_daemon.py` | Daemon mode: agent discovery, every export sink, capability dropping (in a user namespace), and a full discover -> freeze -> seal -> export -> `SIGTERM` run |
 | `tests/test_deploy.py` | The systemd unit, compose file, Dockerfile, DaemonSet and release workflow keep the four-capability split and their hardening; `systemd-analyze verify` |
 | `tests/test_ebpf.py`, `tests/test_ebpf_matrix.py` | eBPF rendering and fail-closed paths (unprivileged); every probe against the real kernel (root) |
+| `tests/test_ebpf_hard.py` (+ `tests/io_uring_open.c`) | The hard layer: rendering, helper commands, CLI wiring (unprivileged); on a real kernel (root): symlink resolution, failed opens, io_uring opens, in-kernel refusal and `SIGSTOP`, exec deny |
+| `tests/test_open_mode.py` | Open mode: no/invalid/expired license still runs with all features; a valid license is honoured; the strict gate can be switched back on |
 
 The full walkthrough, with by-hand commands, is in [testing.md](testing.md).
 
@@ -121,7 +123,7 @@ Ideas, roughly in priority order. Nothing here is committed.
 
 #### Quick wins
 
-- [ ] **Lower evaluation friction.** A fresh clone exits with code 4 at the license gate. Ship either a built-in 14-day trial key or a one-command `docker compose up` demo sandbox, so a security engineer can try it in two minutes before asking for a commercial key.
+- [x] **Lower evaluation friction.** Done: a fresh clone runs in open mode with no license file (see [licensing.md](licensing.md)). Still open: a one-command `docker compose up` demo sandbox.
 - [ ] **Reproducible benchmarks.** Run CASSANDRA against an established benchmark (AgentDojo, CyberSecEval) and publish detection rate, false-positive rate and CPU overhead for System 1 alone and System 1 + Prometheus. The point is evidence that it catches real prompt injections without stalling normal workflows.
 
 #### Human-in-the-loop approval gates (Slack, Teams, PagerDuty)
@@ -176,4 +178,4 @@ targets and `.github/workflows/` the CI and release pipelines. See [deployment.m
 
 ## Licensing
 
-`tests/conftest.py` issues every test a license from a throwaway key. Tests for the license logic itself are in `tests/test_license.py`; use the `licensed(...)` fixture to issue variants (trial, expired, feature-limited). See [licensing.md](licensing.md).
+Without a license file CASSANDRA runs in open mode; `core/license.py` applies that fallback in `activate`/`current`, on top of the strict `evaluate`. `tests/conftest.py` issues every test a license from a throwaway key and sets `CASSANDRA_REQUIRE_LICENSE=1`, so the license tests exercise the strict gate; `tests/test_open_mode.py` clears it. Tests for the license logic itself are in `tests/test_license.py`; use the `licensed(...)` fixture to issue variants (trial, expired, feature-limited). See [licensing.md](licensing.md).

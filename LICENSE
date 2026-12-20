@@ -7,7 +7,7 @@ Licensed Work:      Project CASSANDRA (including all core orchestration,
                     containment, and forensic telemetry files)
 Change Date:        October 19, 2029
 Change License:     Apache License, Version 2.0
-Licensor Contact:   [ contact information goes here ]
+Licensor Contact:   videsh.arivazhagan@gmail.com
                     (Institutions and organisations: contact the Licensor to
                     request a license. See Additional Use Grant, item 4.)
 
@@ -118,3 +118,23 @@ Terms
    COMMERCIAL DAMAGES OR LOSSES, ARISING OUT OF OR RELATED TO YOUR USE OR 
    INABILITY TO USE THE LICENSED WORK, HOWEVER CAUSED, REGARDLESS OF THE THEORY 
    OF LIABILITY (CONTRACT, TORT, OR OTHERWISE).
+
+8. Technical Operation Is Not Permission: The Licensed Work is built so that it
+   starts and runs without a license file and without contacting any server
+   ("open mode"). That is a matter of convenience in how the software is
+   distributed. It does not grant, imply or enlarge any right, does not waive
+   any term of this License, and is not evidence that your use is permitted.
+   Whether you may use the Licensed Work is decided only by the Additional Use
+   Grant above and by any separate written license issued to you by the
+   Licensor. This applies equally to a copy that has no license file, to one
+   whose license file is missing, expired or invalid, and to any copy whose
+   technical checks have been disabled, bypassed or removed.
+
+9. License Files: Where the Licensor issues a license file (a signed file read
+   by the Licensed Work), that file is a means of delivering and recording a
+   written license; it is not the license itself. The written license, with
+   its named licensee, scope, term and conditions, controls. A license file
+   confers nothing beyond that written license, and the expiry, caps, machine
+   binding and feature list in a license file do not narrow or widen the
+   written license unless it says so. Using a license file issued to someone
+   else, or one that has been altered, is a use outside this License.

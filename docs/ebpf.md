@@ -17,7 +17,7 @@ list of files and programs inside the kernel, before the call returns (`--ebpf-e
 sudo apt install clang llvm gcc make libbpf-dev libelf-dev zlib1g-dev
 
 # 2. Build the probes and the helper
-make -C ebpf                        # produces ebpf/build/cassandra-ebpf and cassandra.bpf.o
+make -C ebpf                        # produces ebpf/build/cassandra-ebpf, cassandra.bpf.o and cassandra-hard.bpf.o
 
 # 3. Let your user run the helper (see "Privileges"), then:
 uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser" --ebpf --tui
@@ -31,6 +31,7 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 |---|---|
 | `--ebpf` | Watch guarded agents in the kernel. |
 | `--ebpf-optional` | With `--ebpf`: degrade to log-only instead of failing closed. |
+| `--no-hard` (helper flag) | Do not load the hard layer; keep only the tracepoint probes. Pass it through `--ebpf-loader`. |
 | `--ebpf-loader COMMAND` | Run the helper this way (default: `sudo -n ebpf/build/cassandra-ebpf`, or no `sudo` as root). |
 | `--ebpf-enforce` | Hard layer: refuse deny-listed files/programs in the kernel and stop the process. |
 | `--ebpf-deny [open\|exec\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). |
@@ -39,8 +40,11 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 ## Requirements
 
 - Linux 5.8 or newer (BPF ring buffer, `bpf_get_ns_current_pid_tgid`). Tested on 6.18 under WSL2.
-- No BTF or `vmlinux.h` is needed: the programs use only syscall tracepoints and
+- The tracepoint probes need no BTF or `vmlinux.h`: they use only syscall tracepoints and
   `sched_process_fork`, whose layouts the helper checks at start.
+- The optional [hard layer](#the-hard-layer) needs kernel BTF (`/sys/kernel/btf/vmlinux`, `CONFIG_DEBUG_INFO_BTF`) at
+  run time and `fmod_ret` on `security_*` functions (5.7+). Building it needs no `bpftool`: the kernel types it reads
+  are declared in `ebpf/vmlinux_min.h` and relocated against the running kernel (CO-RE).
 - Build: `clang` (BPF target), `gcc`, `make`, `libbpf` 1.x headers, `libelf`, `zlib`.
 - Root to *run* the helper (below).
 
@@ -65,6 +69,7 @@ Only the small C helper is privileged. The Python side runs as you, starts the h
 sudo install -d -o root -g root -m 0755 /usr/local/libexec/cassandra
 sudo install -o root -g root -m 0755 ebpf/build/cassandra-ebpf /usr/local/libexec/cassandra/
 sudo install -o root -g root -m 0644 ebpf/build/cassandra.bpf.o /usr/local/libexec/cassandra/
+sudo install -o root -g root -m 0644 ebpf/build/cassandra-hard.bpf.o /usr/local/libexec/cassandra/   # optional hard layer
 
 # /etc/sudoers.d/cassandra   (edit with: sudo visudo -f /etc/sudoers.d/cassandra)
 youruser ALL=(root) NOPASSWD: /usr/local/libexec/cassandra/cassandra-ebpf ""
@@ -73,7 +78,7 @@ export CASSANDRA_EBPF_LOADER=/usr/local/libexec/cassandra/cassandra-ebpf
 ```
 
 The trailing `""` means *no arguments are allowed*. The helper takes its probe object from beside
-its own binary, so this rule cannot be used to load other BPF programs. **Never** point such a rule
+its own binary (both `cassandra.bpf.o` and `cassandra-hard.bpf.o`), so this rule cannot be used to load other BPF programs. **Never** point such a rule
 at a binary in a directory you can write to: that is a root shell for anything running as you,
 including the agent you are guarding.
 
@@ -105,7 +110,7 @@ multicast or an internal range (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7
 The documentation ranges (`203.0.113.0/24` etc.) deliberately count as external because demos use
 them.
 
-Verified on a live kernel (6.18, WSL2): all 34 probes attach with no warnings, and
+Verified on a live kernel (6.18, WSL2): all 34 tracepoint/uprobe probes plus the 3 hard-layer hooks attach with no warnings (`ready` reports 37 probes, 3 of them hard), and
 `tests/test_ebpf_matrix.py` triggers every one of them (`execveat`, `openat2`, `setresuid`,
 `process_vm_writev`, `init_module`/`finit_module`, `setns`, `renameat*`, `unlinkat`, `fchmodat`, the
 `sendmsg`/`sendmmsg`/`write`/`io_uring_*` probes included) and checks the raw event and the rendered line.
@@ -335,6 +340,8 @@ tested the cgroup map by hand on a plain host, not on Kubernetes.
 | `no libssl found: TLS taint tracking is off` (warn) | No system OpenSSL in a standard path. Name one with `--tls-lib`. Everything else works. |
 | A long `BPF program load failed` warning | The kernel's verifier refused a probe. The message ends with its reason; report it with the kernel version. |
 | `cannot attach essential probe` | Kernel lacks `CONFIG_FTRACE_SYSCALLS` or tracefs is not mounted: `mount -t tracefs nodev /sys/kernel/tracing`. |
+| `hard kernel layer not loaded: ...` (warn) | No BTF, no `fmod_ret` on this kernel, or the verifier refused the object. CASSANDRA keeps the tracepoint probes; `--ebpf-enforce` then has nothing to enforce with (the helper answers `enforce: the hard kernel layer is not loaded`). The message ends with the kernel's reason. |
+| `hard probe hard_X not attached` (warn) | One hook is missing on this kernel (for example no `commit_creds` kprobe). The others still work; if `hard_file_open` is missing the tracepoint opens keep reporting. |
 | `kernel layout mismatch` | A tracepoint record differs from what the programs expect; rebuild, and report the kernel version. |
 | `load failed: Operation not permitted` | Not root, or `kernel.unprivileged_bpf_disabled`/lockdown blocks BPF; also check `ulimit -l` on kernels < 5.11. |
 | `KERNEL: LOST` in the dashboard | The helper exited; see `cassandra.log` for its last message. |

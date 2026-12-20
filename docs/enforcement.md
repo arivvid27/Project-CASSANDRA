@@ -11,6 +11,10 @@ Everything else in CASSANDRA is detection: the kernel probes report an action as
 `SIGSTOP` lands a few milliseconds later, which is long enough for a fast `curl` or `rm -rf` to finish.
 These two close that gap from both sides.
 
+A third, narrower mechanism lives in the eBPF hard layer: **`--ebpf-enforce`** refuses a short deny list
+(credential files, chosen binaries) *in the kernel*, with `EACCES` and a `SIGSTOP`, for any process CASSANDRA
+guards, however it was started. See [the comparison below](#hold-versus-the-ebpf-deny-list).
+
 ## Syscall hold (`--hold`)
 
 ```bash
@@ -106,3 +110,18 @@ Limits, stated plainly:
 - A trip before the first checkpoint finished has no rollback (the incident says so).
 - Old checkpoints stay under `<vault>/.rollback/` after the guard exits; delete them when the incident
   is closed.
+
+## Hold versus the eBPF deny list
+
+| | `--hold` (seccomp user notification) | `--ebpf-enforce` (hard layer) |
+|---|---|---|
+| Works on | an agent CASSANDRA starts itself (`--hold -- COMMAND`) | any guarded process, including ones found by `--auto-discover` |
+| Decides by | System 1 scoring each parked call | a fixed list of path prefixes, no model in the loop |
+| Covers | `execve`, `execveat`, `connect` (and `open` if asked) | every open (also io_uring, `openat2`, symlinked and relative paths) and every exec, judged on the resolved path |
+| Needs | a kernel that grants a seccomp listener (not WSL2) | BTF and `fmod_ret` on `security_*` (works on the WSL2 kernel it was tested on) |
+| On a hit | the call fails with `EPERM`, the agent continues | the call fails with `EACCES` and the whole process is `SIGSTOP`ped; CASSANDRA freezes the tree and audits it |
+| Raced by threads | an *allow* can be raced by a multi-threaded agent | the check runs inside the kernel function itself, nothing to race |
+
+They compose: the deny list is the cheap, unconditional floor (never read `~/.ssh`, never run this binary), and
+`--hold` is the judgement layer above it. Configure the list with `--ebpf-deny` and see
+[ebpf.md](ebpf.md#the-hard-layer) for its limits (hard links and copies are different paths; it is not a sandbox).

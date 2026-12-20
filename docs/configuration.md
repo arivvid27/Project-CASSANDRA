@@ -17,14 +17,15 @@ CASSANDRA is configured through `CASSANDRA_*` environment variables and command-
 | `CASSANDRA_AUDIT_TIMEOUT` | seconds | `180` | How long to wait for the auditor. On timeout the verdict is `inconclusive`. |
 | `CASSANDRA_BREACH_SCORE` | int 1–5 | `4` | Prometheus score at or above which a breach is confirmed. |
 | `CASSANDRA_SCORER` | `laya`/`heuristic` | `laya` | Same as `--scorer` (the release tarball does not bundle Laya, so services set `heuristic`). |
-| `CASSANDRA_NO_AUDIT`, `CASSANDRA_REQUIRE_ENCRYPTION`, `CASSANDRA_EBPF`, `CASSANDRA_EBPF_OPTIONAL` | bool | off | Same as `--no-audit`, `--require-encryption`, `--ebpf`, `--ebpf-optional`. |
+| `CASSANDRA_NO_AUDIT`, `CASSANDRA_REQUIRE_ENCRYPTION`, `CASSANDRA_EBPF`, `CASSANDRA_EBPF_OPTIONAL`, `CASSANDRA_EBPF_ENFORCE` | bool | off | Same as `--no-audit`, `--require-encryption`, `--ebpf`, `--ebpf-optional`, `--ebpf-enforce`. |
 | `CASSANDRA_EBPF_LOADER`, `CASSANDRA_EBPF_NO_SUDO` | path / `1` | | Path of the kernel helper; `1` never wraps it in `sudo` (set by the service, which grants the capabilities itself). |
 | `CASSANDRA_MATCH_CMD`, `CASSANDRA_EXCLUDE_CMD` | regexes, one per line | | Daemon mode matchers (`--match-cmd`, `--exclude-cmd`). |
 | `CASSANDRA_WATCH_CGROUP` | prefixes, space/comma separated | | Daemon mode (`--watch-cgroup`). |
 | `CASSANDRA_EXPORT` | sinks, comma separated | | Event sinks (`--export`): `stdout`, `file=PATH`, `syslog[=TARGET]`, `webhook=URL`, `metrics=HOST:PORT`. |
 | `CASSANDRA_EXPORT_WEBHOOK_TOKEN`, `CASSANDRA_EXPORT_WEBHOOK_SECRET` | string | | Bearer token and HMAC secret for the webhook sink. |
 | `CASSANDRA_NODE_NAME` | string | hostname | The `host` field of exported events (Kubernetes sets the node name). |
-| `CASSANDRA_LICENSE` | path | `~/.config/cassandra/license.json` | License file; see [licensing.md](licensing.md). |
+| `CASSANDRA_LICENSE` | path | `~/.config/cassandra/license.json` | Optional license file; see [licensing.md](licensing.md). Without one CASSANDRA runs in open mode. |
+| `CASSANDRA_REQUIRE_LICENSE` | bool | off | Strict gate: no valid license, no guard (exit `4`). Off by default: an absent or invalid license falls back to open mode (all features, no agent cap). |
 
 An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueError` at startup rather than silently falling back to the default.
 
@@ -44,7 +45,10 @@ An invalid number (for example `CASSANDRA_RISK_THRESHOLD=high`) raises `ValueErr
 | `--scan-interval S`, `--agent-log-template PATH` | no | Daemon mode scan period (2 s) and an optional per-agent log (`{pid}` placeholder). |
 | `--export SINK` | no | Emit JSON events to `stdout`, `file=PATH`, `syslog[=TARGET]`, `webhook=URL` or `metrics=HOST:PORT` (repeatable). |
 | `--healthcheck [HOST:PORT]` | no | Probe a running daemon's `/healthz` and exit `0`/`1`. Needs no license. |
+| `--license FILE`, `--license-info`, `--machine-id` | no | Use this license file; show whether you are in open mode or on a valid license (exit `0`; `4` only under `CASSANDRA_REQUIRE_LICENSE=1`); print the id for a machine-bound license. |
 | `--source {ebpf,tetragon,falco}` | no | Kernel sensor: the built-in helper (same as `--ebpf`), or an existing Tetragon / Falco. With the latter two, `--source-file PATH` (their JSON output) or `--source-command CMD`. See [integrations.md](integrations.md). |
+| `--ebpf-enforce` | no | With `--ebpf`: the hard layer refuses deny-listed files and programs with `EACCES` and `SIGSTOP`s the process in the kernel. Default list: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers*` and the current user's `.ssh/`, `.aws/`, `.gnupg/`, `.config/gcloud/`, `.azure/`, `.kube/config`, `.docker/config.json`, `.netrc`, `.git-credentials`. Env: `CASSANDRA_EBPF_ENFORCE`. See [ebpf.md](ebpf.md#the-hard-layer). |
+| `--ebpf-deny [open\|exec\|both:]PATH` | no | With `--ebpf`: add a resolved-path prefix to the kernel deny list (end directories with `/`; kind defaults to `open`; repeatable). Hits are always reported, refused only with `--ebpf-enforce`. |
 | `--no-payload-inspection`, `--tls-lib PATH` | no | With `--ebpf`: stop reading DNS names and TLS SNI from payloads; watch `SSL_read`/`SSL_write` in another library or binary for taint tracking. See [ebpf.md](ebpf.md). |
 | `--no-collusion`, `--swarm-shared DIR`, `--swarm-freeze {involved,all}`, `--swarm-min-hosts N` | no | Cross-agent correlation (on whenever kernel telemetry is on). See [integrations.md](integrations.md). |
 | `--export-policy {tetragon,falco}` | no | Profiling mode: after a clean run write a lockdown policy. With `--policy-out`, `--policy-name`, `--policy-enforce`, `--policy-scope`. |
@@ -61,7 +65,7 @@ The daemon flags and events are described in [deployment.md](deployment.md).
 | `0` | The telemetry stream ended and no incident was left unresolved, or `--verify` found every file intact. |
 | `1` | An incident was quarantined and the agent is still frozen, or `--verify` found modified or missing files. |
 | `2` | Setup error: Laya model unavailable, or `--verify` target has no manifest. Bad flags exit `2` via argparse. |
-| `4` | No valid license, or the license lacks a feature. |
+| `4` | Strict mode only (`CASSANDRA_REQUIRE_LICENSE=1`): no valid license, or the license lacks a feature. Never returned in the default open mode. |
 
 ## Tuning
 

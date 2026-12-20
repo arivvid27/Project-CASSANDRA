@@ -34,7 +34,7 @@ Two processes, two pairs of capabilities:
 
 | Process | Capabilities | Why | What it gives up |
 |---|---|---|---|
-| `cassandra-ebpf` (C helper) | `CAP_BPF`, `CAP_PERFMON` | load the probes, update their maps, attach them to syscall tracepoints | drops **every other capability** once its probes are attached |
+| `cassandra-ebpf` (C helper) | `CAP_BPF`, `CAP_PERFMON` | load the probes, update their maps, attach them to syscall tracepoints and (hard layer) to `security_*` functions via `fmod_ret`/`kprobe` | drops **every other capability** once its probes are attached |
 | `cassandra` (supervisor) | `CAP_KILL`, `CAP_SYS_PTRACE` | `SIGSTOP`/`SIGCONT`/`SIGKILL` agents owned by other users; read their `/proc/<pid>` for the incident snapshot | drops `CAP_BPF`/`CAP_PERFMON` right after starting the helper |
 
 systemd, Docker and Kubernetes can only grant capabilities to the *service*, so the unit grants all
@@ -171,8 +171,10 @@ cassandra-<version>-linux-<arch>/
 ```
 
 **License key.** The public key that verifies licenses is compiled in from `core/license_pubkey.py`.
-Run the generator's `keygen --install` and commit that file before you build a release; a build
-without it refuses to run (see [licensing.md](licensing.md)). Compiled binaries are never committed:
+A license is optional: a build without a key, or without a license file, runs in open mode (see
+[licensing.md](licensing.md)). If you issue licenses, run the generator's `keygen --install` and commit that
+file before you build a release; a build that must refuse unlicensed use also sets `CASSANDRA_REQUIRE_LICENSE=1`
+in its service environment. Compiled binaries are never committed:
 `build/` and `dist/` are git-ignored, and the release workflow produces them on tag.
 
 **Laya.** The default System 1 scorer is the Laya model, which needs PyTorch. A standalone build
@@ -211,8 +213,9 @@ sudo ./install.sh                     # add --enable --start to turn it on immed
 Then:
 
 ```bash
-sudo cp your-license.json /etc/cassandra/license.json
-sudo chgrp cassandra /etc/cassandra/license.json && sudo chmod 0640 /etc/cassandra/license.json
+# optional: without a license the service runs in open mode (all features)
+# sudo cp your-license.json /etc/cassandra/license.json
+# sudo chgrp cassandra /etc/cassandra/license.json && sudo chmod 0640 /etc/cassandra/license.json
 sudoedit /etc/cassandra/cassandra.env           # CASSANDRA_MATCH_CMD, CASSANDRA_EXPORT, CASSANDRA_OLLAMA_URL ...
 sudo -u cassandra env CASSANDRA_VAULT_DIR=/var/lib/cassandra/vault cassandra --init-vault   # optional: encrypt incidents
 sudo systemctl enable --now cassandra
@@ -248,7 +251,7 @@ deletes them).
 
 ```bash
 docker build -f deploy/docker/Dockerfile -t cassandra:latest .            # or pull ghcr.io/<owner>/cassandra:<version>
-cp your-license.json deploy/docker/license.json
+# optional license: cp your-license.json deploy/docker/license.json, then uncomment its volume in the compose file
 CASSANDRA_MATCH_CMD='my-agent|langgraph run' \
 CASSANDRA_OLLAMA_URL=http://ollama.internal:11434 \
     docker compose -f deploy/docker/docker-compose.yml up -d
@@ -278,7 +281,7 @@ process no effective capabilities, because container runtimes do not grant ambie
 docker build -f deploy/docker/Dockerfile -t registry.example.com/cassandra:1.2.3 . && docker push registry.example.com/cassandra:1.2.3
 # edit deploy/kubernetes/kustomization.yaml (image) and configmap.yaml (CASSANDRA_MATCH_CMD, CASSANDRA_OLLAMA_URL)
 kubectl create namespace cassandra-system
-kubectl -n cassandra-system create secret generic cassandra-secrets --from-file=license.json=./license.json
+kubectl -n cassandra-system create secret generic cassandra-secrets --from-file=license.json=./license.json   # optional: the Secret is marked optional, skip it to run in open mode
 kubectl apply -k deploy/kubernetes
 kubectl -n cassandra-system rollout status ds/cassandra
 kubectl -n cassandra-system logs ds/cassandra -f
@@ -299,7 +302,7 @@ Things to know:
 - The namespace is labelled `pod-security.kubernetes.io/enforce: privileged`. That is the level at
   which `hostPID` and `hostPath` are admitted; it does not make the container privileged.
 - Events carry the **node** name (`CASSANDRA_NODE_NAME` from the downward API), not the pod's.
-- Licenses are best issued with `--any-machine` (a pod has no stable `/etc/machine-id`) and an
+- If you use licenses, issue them with `--any-machine` (a pod has no stable `/etc/machine-id`) and an
   expiry; the license lives in the `cassandra-secrets` Secret. Trial state is on the node's hostPath.
 - Encrypting incidents: run `cassandra --init-vault` on a trusted machine, put the resulting
   `.vault.json` in the Secret as `vault.json`, and an init container installs it on first start.
@@ -359,9 +362,10 @@ Every event: `schema` (1), `time` (epoch seconds), `host` (node name), `event`, 
 | `false_alarm` | `pid`, `audit_score`, `strikes`, `risk` (the agent was resumed) |
 | `frozen`, `released`, `terminated` | `pid`, `by` (`operator`: from the dashboard) |
 | `collusion` | `collusion` (kind), `detail`, `agents` |
+| `kernel_denied` | `pid` (the guarded agent), `call` (`open`/`exec_hard`), `path` (the hard layer refused it with `EACCES` and stopped the process; a forced trip follows) |
 | `syscall_blocked` | `pid`, `syscall`, `line`, `reason`, `risk` (a held call was refused with `EPERM`) |
 | `kernel_lost` | `reason` (the helper died; guarded agents are tripped unless `--ebpf-optional`) |
-| `license_invalid` | `reason` (guarding continues for this run; new agents are refused) |
+| `license_invalid` | `reason` (strict mode only, `CASSANDRA_REQUIRE_LICENSE=1`: guarding continues for this run; new agents are refused. Never emitted in open mode) |
 
 Metrics: `cassandra_events_total{event=...}`, `cassandra_agents_guarded`, `cassandra_agents_frozen`,
 `cassandra_agents_quarantined`, `cassandra_incidents_total`, `cassandra_kernel_up`,
@@ -402,7 +406,7 @@ auditor never resumes anything. `CASSANDRA_NO_AUDIT=1` skips System 2 altogether
 
 ## Licensing a deployment
 
-A license file is required on every node. Machine-bound licenses use `cassandra --machine-id`
+A license file is optional: a node without one runs in open mode (all features, no agent cap). Set `CASSANDRA_REQUIRE_LICENSE=1` if every node must hold a valid one. Machine-bound licenses use `cassandra --machine-id`
 (`/etc/machine-id`); use `--any-machine` licenses with an expiry for containers and cloned VM images.
 Locations: `/etc/cassandra/license.json` (systemd and containers; `CASSANDRA_LICENSE`), or
 `~/.config/cassandra/license.json` for a user. The agent cap (`--max-agents`) counts live guarded
@@ -423,8 +427,8 @@ agents per daemon. Details and the vendor tooling: [licensing.md](licensing.md).
 Environment variables the daemon reads (flags win): `CASSANDRA_MATCH_CMD`, `CASSANDRA_WATCH_CGROUP`,
 `CASSANDRA_EXCLUDE_CMD`, `CASSANDRA_EXPORT`, `CASSANDRA_EXPORT_WEBHOOK_TOKEN`,
 `CASSANDRA_EXPORT_WEBHOOK_SECRET`, `CASSANDRA_NODE_NAME`, `CASSANDRA_SCORER`, `CASSANDRA_NO_AUDIT`,
-`CASSANDRA_EBPF` / `CASSANDRA_EBPF_OPTIONAL`, `CASSANDRA_EBPF_LOADER`, `CASSANDRA_EBPF_NO_SUDO`,
-`CASSANDRA_REQUIRE_ENCRYPTION`, plus the settings in [configuration.md](configuration.md).
+`CASSANDRA_EBPF` / `CASSANDRA_EBPF_OPTIONAL` / `CASSANDRA_EBPF_ENFORCE`, `CASSANDRA_EBPF_LOADER`, `CASSANDRA_EBPF_NO_SUDO`,
+`CASSANDRA_REQUIRE_ENCRYPTION`, `CASSANDRA_REQUIRE_LICENSE`, plus the settings in [configuration.md](configuration.md).
 
 ## What is verified and what is not
 
@@ -437,9 +441,10 @@ Verified on the development machine (WSL2, kernel 6.18, no root):
   holds all capabilities): `CAP_BPF`/`CAP_PERFMON` are removed from the supervisor and everything
   but those two from the helper's C code;
 - `systemd-analyze verify` on the unit;
-- the Nuitka standalone build (88 MB, starts, `--help`, license check, finds `bin/cassandra-ebpf`).
+- the Nuitka standalone build (88 MB, starts, `--help`, license check, finds `bin/cassandra-ebpf`);
+- the hard eBPF layer loading and enforcing as **root** on the development machine (see [ebpf.md](ebpf.md#the-hard-layer)).
 
-**Not verified**, because it needs root, a cluster or GitHub: running the service under systemd with
+**Not verified**, because it needs a cluster, GitHub or a real service host: the hard layer attaching with only `CAP_BPF` + `CAP_PERFMON` (no root; the tracepoint probes are known to need tracefs access, `fmod_ret` attachment has not been tried under capabilities alone), running the service under systemd with
 the file capability and ambient set on a real host; the Docker build and a running container;
 the manifests against a live Kubernetes cluster; the GitHub Actions workflows; a standalone build with
 Laya bundled; the tracefs behaviour on hosts other than the WSL2 one described above; and

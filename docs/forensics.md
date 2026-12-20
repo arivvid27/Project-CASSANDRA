@@ -34,6 +34,8 @@ The inputs to the decision.
 
 `laya_score` and `laya_logits` hold whatever the installed scorer returned. With `--scorer heuristic` the logits are the weights of the rules that matched.
 
+With kernel telemetry (`--ebpf`) the bundle also carries `kernel_events`: the **unredacted** JSON events behind the window, one per line (see the [event reference](ebpf.md#event-reference)). Events from the hard layer add fields that matter as evidence: `hard` (the path is the one the kernel resolved), `denied` (the call was refused with `EACCES` and the process stopped in the kernel, not merely reported) and `failed` (an open that never reached the file, with its errno). A bundle sealed because of a kernel refusal has `suspicion` set to `kernel refused <call> of <path>`; the matching `kernel_denied` export event names the same path. Redaction applies only to what is shown and sent to the models, so encrypt the vault.
+
 ### `process_snapshot.json`
 
 ```json

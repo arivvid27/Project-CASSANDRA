@@ -2,6 +2,7 @@
 
 [![License: BSL 1.1](https://img.shields.io/badge/license-BSL%201.1-blue)](LICENSE)
 [![Status: Commercial Proprietary](https://img.shields.io/badge/status-commercial%20proprietary-lightgrey)](LICENSE)
+[![Runs without a license file](https://img.shields.io/badge/run-no%20license%20file%20needed-brightgreen)](docs/licensing.md)
 [![Platform: Linux / WSL2](https://img.shields.io/badge/platform-Linux%20%2F%20WSL2-informational)](#requirements)
 
 An embedded, non-verbal threat-hunting and forensic containment agent that monitors, evaluates and freezes rogue agentic workflows at machine speed.
@@ -77,11 +78,13 @@ See [docs/architecture.md](docs/architecture.md) for the module-by-module design
 | Syscall hold (`--hold`: seccomp user notification parks risky calls until scored) | Implemented; the logic is tested everywhere, the parked-syscall tests need a kernel that grants a seccomp listener (not WSL2). See [enforcement](docs/enforcement.md) |
 | Workspace snapshots and `--rollback` (copy, btrfs, overlayfs) | Implemented, tested (copy and orchestrator flow for real; btrfs and overlay through their commands, not on real btrfs/overlay mounts) |
 | DNS/SNI capture, `sendmsg`/`sendmmsg`, io_uring, TLS taint (eBPF) | Implemented, tested on a real kernel (6.18 WSL2) |
+| Hard kernel layer: hooks on `security_file_open`, `security_socket_connect`, `commit_creds`; kernel-resolved paths (no TOCTOU, symlink or io_uring bypass); `--ebpf-enforce` refuses a deny list with `EACCES` and `SIGSTOP`s the process in the kernel | Implemented, tested on a real kernel (6.18 WSL2); optional at run time, falls back to the tracepoint probes. See [the hard layer](docs/ebpf.md#the-hard-layer) |
+| Licensing | Optional. Runs in open mode (all features, no cap) without a license file; a valid license is still honoured; `CASSANDRA_REQUIRE_LICENSE=1` restores the strict gate. See [docs/licensing.md](docs/licensing.md) |
 | Swarm collusion graph, `--source tetragon\|falco`, `--export-policy` | Implemented, tested against recorded/synthetic events; generated policies not loaded into a live Tetragon/Falco |
 | Fine-tuned System 1 / System 2 checkpoints | **Not done.** Needs training data and GPUs; the scorer still loads the base Laya model |
 | System 1 Laya scorer (`LayaScorer`, `CassandraCore.load_model`) | Implemented. Loads the Laya encoder on CPU (`CASSANDRA_LAYA_MODEL`, default `convaiinnovations/laya`); needs `requirements-inference.txt`. The base checkpoint is not yet tuned for agent attacks |
 
-If the `laya` package is not installed, the default `--scorer laya` exits with code `2`; install `requirements-inference.txt` or pass `--scorer heuristic`. The rest of the pipeline is fully exercised by the test suite (47 tests).
+If the `laya` package is not installed, the default `--scorer laya` exits with code `2`; install `requirements-inference.txt` or pass `--scorer heuristic`. The rest of the pipeline is fully exercised by the test suite (406 tests; the privileged eBPF ones need root and skip otherwise).
 
 ---
 
@@ -128,16 +131,18 @@ CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDR
 
 ### License
 
-CASSANDRA runs straight after a clone or a release download: with no license file it starts in **open mode**, every feature on and no agent cap. A license file is optional. If you have one (commercial, or a 30-day trial that starts at first run), put it at `~/.config/cassandra/license.json` or set `CASSANDRA_LICENSE`; it is checked offline against a signature, no server involved, and its caps and expiry are then honoured. `cassandra --license-info` shows which mode you are in and `cassandra --machine-id` prints the id for a machine-bound license. A deployment that must hold a license can set `CASSANDRA_REQUIRE_LICENSE=1` to restore the strict gate (no valid license, no guard). Verifying and decrypting existing incidents always works. Open mode is a technical default only: the terms in [LICENSE](LICENSE) still apply. See [docs/licensing.md](docs/licensing.md).
+CASSANDRA runs straight after a clone or a release download: with no license file it starts in **open mode**, every feature on and no agent cap. A license file is optional. If you have one (commercial, or a 30-day trial that starts at first run), put it at `~/.config/cassandra/license.json` or set `CASSANDRA_LICENSE`; it is checked offline against a signature, no server involved, and its caps and expiry are then honoured. `cassandra --license-info` shows which mode you are in and `cassandra --machine-id` prints the id for a machine-bound license. A deployment that must hold a license can set `CASSANDRA_REQUIRE_LICENSE=1` to restore the strict gate (no valid license, no guard). Verifying and decrypting existing incidents always works. Open mode is a technical default only: the terms in [LICENSE](LICENSE) still apply, and Terms 8 and 9 there say so explicitly (running is not permission; a license file records a written license, it is not the license). See [docs/licensing.md](docs/licensing.md).
 
 ### Kernel telemetry (eBPF, Linux)
 
 ```bash
-make -C ebpf                 # needs clang, libbpf-dev, libelf-dev, zlib1g-dev
+make -C ebpf                 # needs clang, gcc, make, libbpf-dev, libelf-dev, zlib1g-dev (no bpftool or vmlinux.h needed)
 uv run cassandra --pid 4242 --telemetry agent.log --intent "Refactor the parser" --ebpf --tui
 ```
 
 `--ebpf` makes the kernel report what the agent really does (processes started, files opened, hosts connected to, privilege changes) and scores it alongside the agent's own log, so an agent that never logs `cat ~/.ssh/id_rsa` still trips. The privileged part is a small C helper run through `sudo -n`; see [docs/ebpf.md](docs/ebpf.md) for the sudoers rule, the event reference, what it cannot see, and containers.
+
+On a kernel with BTF the helper also loads a **hard layer** that hooks the kernel's own security functions, so the paths it reports are the resolved ones and cannot be changed after the probe read them, symlinks, relative paths and io_uring included. Add `--ebpf-enforce` to have the kernel refuse a deny list (SSH/cloud credentials, `/etc/shadow`, anything you add with `--ebpf-deny`) with `EACCES` and `SIGSTOP` the process before the call returns; CASSANDRA then freezes and audits as usual. Details and limits: [docs/ebpf.md](docs/ebpf.md#the-hard-layer).
 
 ### Stop it before it happens, and undo it after
 
@@ -297,9 +302,11 @@ project_cassandra/
 │   └── config.py              # Settings and CASSANDRA_* environment variables
 ├── telemetry/
 │   ├── sniffer.py             # Tails a log file or named pipe into windows
-│   ├── ebpf.py                # Kernel telemetry collector, rendering, taint tracking
+│   ├── ebpf.py                # Kernel telemetry collector, rendering, taint tracking, deny/enforce commands
 │   └── sources.py             # Tetragon / Falco as the kernel sensor
-├── tests/                     # pytest suite (no GPU or network needed)
+├── ebpf/                      # cassandra.bpf.c (tracepoint probes), cassandra-hard.bpf.c (security-function hooks + enforcement),
+│                              #   vmlinux_min.h (CO-RE types), cassandra-ebpf.c (privileged loader), Makefile
+├── tests/                     # pytest suite (no GPU or network needed; privileged eBPF tests skip without root)
 ├── scripts/build_release.sh   # Nuitka standalone build + tarball
 ├── deploy/                    # systemd unit + installer, Dockerfile + compose, Kubernetes DaemonSet, Ollama Modelfile
 ├── .github/workflows/         # ci.yml (tests), release.yml (tagged releases)
@@ -320,7 +327,9 @@ project_cassandra/
 | [Forensics](docs/forensics.md) | Vault layout, hashing, verification, and the integrity guarantees |
 | [Development](docs/development.md) | Setup, tests, writing a scorer, extension points, roadmap |
 | [Deployment](docs/deployment.md) | systemd, Docker and Kubernetes; capabilities; daemon auto-discovery; event exports; a central auditor |
-| [Testing](docs/testing.md) | Stress-testing the license engine and every eBPF probe, by test and by hand |
+| [Testing](docs/testing.md) | Stress-testing the license engine, open mode, every eBPF probe and the hard layer, by test and by hand |
+| [eBPF](docs/ebpf.md) | Kernel telemetry: probes, the hard layer and enforcement, privileges, event reference, blind spots |
+| [Licensing](docs/licensing.md) | Open mode, the optional signed licenses, the strict gate, the vendor tooling |
 | [Enforcement](docs/enforcement.md) | `--hold` (stop a syscall before it runs), workspace snapshots and `--rollback` |
 | [Integrations](docs/integrations.md) | Tetragon and Falco as sensors, swarm collusion, exporting lockdown policies |
 | [Security notes](docs/security.md) | Threat model, known limitations and operational hardening |
@@ -338,4 +347,4 @@ Project CASSANDRA is distributed under the Business Source License 1.1 (BSL 1.1)
 * **Sovereign & military exclusion:** strictly prohibited from deployment, modification or integration by any sovereign state agency, defense contractor or military entity for use in tactical or national security infrastructure.
 * **Change date:** October 19, 2029, after which the work converts to the Apache License 2.0.
 
-To obtain an institutional license (free for qualifying institutions), a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly. The software runs without a license file (open mode, see [docs/licensing.md](docs/licensing.md)); that does not change the terms above, and a license file is how the Licensor delivers a grant once the terms are agreed.
+To obtain an institutional license (free for qualifying institutions), a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly. The software runs without a license file (open mode, see [docs/licensing.md](docs/licensing.md)); that does not change the terms above (see Terms 8 and 9 of the LICENSE): a license file is how the Licensor delivers and records a written grant once the terms are agreed.

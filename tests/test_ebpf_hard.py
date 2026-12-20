@@ -329,3 +329,11 @@ print('CHILD_STATE', state)
     assert "CHILD_STATE T" in out, out  # stopped in the kernel, did not run to completion
     hits = [e for e in parsed if e.get("ev") == "exec_hard" and e.get("denied")]
     assert hits and hits[0]["path"] == str(tool)  # the real file, not the symlink the agent used
+
+
+def test_enforce_can_be_set_from_the_environment(monkeypatch):
+    monkeypatch.setenv("CASSANDRA_EBPF_ENFORCE", "1")
+    ns = main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf"])
+    assert ns.ebpf_enforce
+    monkeypatch.delenv("CASSANDRA_EBPF_ENFORCE")
+    assert not main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf"]).ebpf_enforce

@@ -55,7 +55,7 @@ def test_systemd_unit_passes_systemd_analyze_verify(tmp_path):
 def test_systemd_env_file_only_uses_variables_the_program_reads():
     import re
 
-    known = (ROOT / "main.py").read_text() + (ROOT / "core" / "config.py").read_text() + (ROOT / "core" / "export.py").read_text()
+    known = "".join((ROOT / f).read_text() for f in ("main.py", "core/config.py", "core/export.py", "core/license.py"))
     for line in (DEPLOY / "systemd" / "cassandra.env").read_text().splitlines():
         m = re.match(r"#?(CASSANDRA_[A-Z_]+)=", line)
         if m:

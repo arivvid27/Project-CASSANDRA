@@ -332,7 +332,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error(f"CASSANDRA_SCORER must be laya or heuristic, got {env_scorer!r}")
         args.scorer = env_scorer
     for attr, name in (("no_audit", "CASSANDRA_NO_AUDIT"), ("require_encryption", "CASSANDRA_REQUIRE_ENCRYPTION"),
-                       ("ebpf_optional", "CASSANDRA_EBPF_OPTIONAL"), ("ebpf", "CASSANDRA_EBPF")):
+                       ("ebpf_optional", "CASSANDRA_EBPF_OPTIONAL"), ("ebpf", "CASSANDRA_EBPF"),
+                       ("ebpf_enforce", "CASSANDRA_EBPF_ENFORCE")):
         try:
             if os.environ.get(name) and _parse_bool(os.environ[name], name):
                 setattr(args, attr, True)

@@ -15,10 +15,11 @@ Set `CASSANDRA_REQUIRE_LICENSE=1` in the service environment of any deployment t
 unlicensed (a commercial build, a customer-facing image). Evaluation itself (`license.evaluate`) is
 unchanged and always strict; open mode is applied on top of it in `activate`/`current`.
 
-Open mode is a technical default. It does not change the legal terms in `LICENSE`: the sections below on
-institutions and the free tier describe what the terms require, and a license file is still how a grant is
-delivered. Note that `LICENSE` says institutional use needs a written license first; if you now want that
-to read differently, change `LICENSE`, not just the code.
+Open mode is a technical default. It does not change the legal terms in `LICENSE`, and `LICENSE` now says so
+explicitly (Terms 8 and 9): a copy that runs is not thereby permitted, and a license file delivers and records a
+written license without being the license. The sections below on institutions and the free tier describe what
+the terms require. Who may use the work (item 4's written institutional license, the commercial and government
+restrictions) is unchanged; if you want those to read differently, that is a decision for `LICENSE` alone.
 
 The rest of this page describes the strict gate.
 
@@ -47,8 +48,8 @@ grant is delivered:
    Use a one-year `--expires` and renew it: offline licenses cannot be revoked, so expiry is how you
    withdraw one. The ledger (`~/.cassandra-license/issued.jsonl`) records who got what.
 
-Individuals covered by the personal free tier also need a license file before the software will
-run; issue one the same way (or a trial) when they ask.
+Individuals covered by the personal free tier do not need a license file to run (open mode); issue one the
+same way (or a trial) when they ask for a written grant or want a cap or expiry recorded.
 
 ## What the strict gate can and cannot do
 
@@ -130,9 +131,10 @@ often identical in cloned VM images or containers, so for those use `--any-machi
 Put the file at `~/.config/cassandra/license.json`, or set `CASSANDRA_LICENSE=/path/to/file`, or pass
 `--license FILE`. Check it with `cassandra --license-info`.
 
-## What happens without a valid license
+## What happens without a valid license (strict mode only)
 
-Any guarding command prints a full-screen **flashing** red/white screen with a message in the centre
+In the default open mode nothing happens: an absent or invalid license is not an error (`--license-info` shows
+`OPEN (...)` and why). With `CASSANDRA_REQUIRE_LICENSE=1`, any guarding command prints a full-screen **flashing** red/white screen with a message in the centre
 (why, your contact lines, and the machine id), then exits with code 4. It flashes at 1 Hz and any
 key dismisses it; without a terminal (pipes, CI) the same text is printed once. **Set your contact
 details** in `core/license.py`:
@@ -144,7 +146,8 @@ CONTACT_LINES = ["[ contact information goes here ]"]   # one string per line
 Always free (no license needed), so nobody's evidence is held hostage: `--verify`, `--verify-chain`,
 `--decrypt`, `--machine-id`, `--license-info`.
 
-Expiry **while running** never abandons agents being guarded: the dashboard shows a persistent
+Expiry **while running** never abandons agents being guarded. In open mode a license that expires simply
+turns the process into an open-mode one (everything on, its cap gone). In strict mode the dashboard shows a persistent
 `LICENSE INVALID` notice, guarding continues for that run, new agents cannot be added, and the next
 start is refused. (The consequence: a run that is never restarted outlives its license. If you want a
 hard cut-off, say so; it would freeze the agents it stops guarding.)
@@ -171,6 +174,8 @@ and keep the `ledger` to spot repeat requests.
 How to stress every case (valid, free, expired, tampered, missing, trial) is in [testing.md](testing.md).
 
 
-The test suite generates a throwaway key and issues itself an all-features license (`tests/conftest.py`),
-so it exercises the real check rather than a bypass. Never add a "skip license" environment variable:
-it would be the first thing anyone looked for.
+The test suite generates a throwaway key, issues itself an all-features license and sets
+`CASSANDRA_REQUIRE_LICENSE=1` (`tests/conftest.py`), so it exercises the real, strict check rather than the
+open fallback. `tests/test_open_mode.py` covers the fallback. The one switch that changes behaviour is
+`CASSANDRA_REQUIRE_LICENSE`; there is no separate "skip the check" variable, and a strict deployment must set it
+in an environment the agent cannot change.
