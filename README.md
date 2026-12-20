@@ -128,7 +128,7 @@ CASSANDRA talks to `http://localhost:11434` by default; change it with `CASSANDR
 
 ### License
 
-CASSANDRA needs a license file to run (commercial, or a 30-day trial that starts at first run); the check is offline and signed, no server involved. Put it at `~/.config/cassandra/license.json` or set `CASSANDRA_LICENSE`; `cassandra --license-info` shows its status and `cassandra --machine-id` prints the id to send for a machine-bound license. Without one, the screen flashes a notice and the command exits. Verifying and decrypting existing incidents always works. Vendors: see [docs/licensing.md](docs/licensing.md) (the generator is kept out of the repo).
+CASSANDRA runs straight after a clone or a release download: with no license file it starts in **open mode**, every feature on and no agent cap. A license file is optional. If you have one (commercial, or a 30-day trial that starts at first run), put it at `~/.config/cassandra/license.json` or set `CASSANDRA_LICENSE`; it is checked offline against a signature, no server involved, and its caps and expiry are then honoured. `cassandra --license-info` shows which mode you are in and `cassandra --machine-id` prints the id for a machine-bound license. A deployment that must hold a license can set `CASSANDRA_REQUIRE_LICENSE=1` to restore the strict gate (no valid license, no guard). Verifying and decrypting existing incidents always works. Open mode is a technical default only: the terms in [LICENSE](LICENSE) still apply. See [docs/licensing.md](docs/licensing.md).
 
 ### Kernel telemetry (eBPF, Linux)
 
@@ -338,4 +338,4 @@ Project CASSANDRA is distributed under the Business Source License 1.1 (BSL 1.1)
 * **Sovereign & military exclusion:** strictly prohibited from deployment, modification or integration by any sovereign state agency, defense contractor or military entity for use in tactical or national security infrastructure.
 * **Change date:** October 19, 2029, after which the work converts to the Apache License 2.0.
 
-To obtain an institutional license (free for qualifying institutions), a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly. The software also needs a license file to run (see [docs/licensing.md](docs/licensing.md)); the Licensor issues it once the terms are agreed.
+To obtain an institutional license (free for qualifying institutions), a paid Commercial License or a 30-day Time-Locked Enterprise Evaluation Key, contact the Licensor directly. The software runs without a license file (open mode, see [docs/licensing.md](docs/licensing.md)); that does not change the terms above, and a license file is how the Licensor delivers a grant once the terms are agreed.

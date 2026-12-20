@@ -38,7 +38,7 @@ from core import (
     SwarmOrchestrator,
     TelemetryEvent,
 )
-from core.audit_engine import NullAuditor
+from core.audit_engine import NullAuditor, make_auditor
 from core.orchestrator import AgentState
 from core import license as license_mod
 from core import privs, vault_crypto
@@ -88,6 +88,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-payload-inspection",
         action="store_true",
         help="With --ebpf: do not read DNS names and TLS SNI out of write()/send() payloads",
+    )
+    p.add_argument(
+        "--ebpf-enforce",
+        action="store_true",
+        help="With --ebpf: refuse deny-listed files and programs inside the kernel (EACCES) and SIGSTOP the "
+        "process before the call returns, then freeze and audit as usual. Default list: SSH/cloud/GPG credentials "
+        "of the current user, /etc/shadow, /etc/sudoers. Needs the hard layer (see docs/ebpf.md)",
+    )
+    p.add_argument(
+        "--ebpf-deny",
+        action="append",
+        default=[],
+        metavar="[open|exec|both:]PATH",
+        help="With --ebpf: add a resolved-path prefix to the kernel deny list (end directories with '/'; "
+        "default kind: open). Reported always, refused with --ebpf-enforce (repeatable)",
     )
     p.add_argument(
         "--tls-lib",
@@ -154,7 +169,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--policy-out", type=Path, metavar="FILE", help="Where --export-policy writes (default: cassandra-<kind>-policy.yaml)")
     p.add_argument("--policy-name", default="agent", help="Name for the generated policy")
-    p.add_argument("--policy-enforce", action="store_true", help="Tetragon: kill on violation (default audits only); needs --policy-scope")
+    p.add_argument("--policy-enforce", action="store_true", help="Tetragon: signal the process on violation (default audits only); needs --policy-scope")
+    p.add_argument("--policy-signal", choices=["SIGSTOP", "SIGKILL"], default="SIGSTOP",
+                   help="With --policy-enforce: the signal Tetragon sends in the kernel (SIGSTOP keeps the process's memory for forensics)")
+    p.add_argument("--policy-override", action="store_true",
+                   help="With --policy-enforce: also make the hooked call fail with EPERM (needs CONFIG_BPF_KPROBE_OVERRIDE)")
     p.add_argument(
         "--policy-scope",
         action="append",
@@ -644,7 +663,7 @@ def license_gate(args: argparse.Namespace, feature: str | None = None) -> int | 
 def license_info(args: argparse.Namespace) -> int:
     status = license_mod.activate(args.license)
     print(license_mod.summary(status))
-    if status.license:
+    if status.license and not status.open_mode:
         lic = status.license
         print(f"  id        {lic.id}\n  licensee  {lic.licensee} <{lic.contact}>\n  type      {lic.type}")
         print(f"  features  {', '.join(sorted(lic.features)) or 'none'}\n  max agents {lic.max_agents or 'unlimited'}")
@@ -773,6 +792,10 @@ def main(argv: list[str] | None = None) -> int:
                 collector.set_payload_inspection(False)
             for lib in args.tls_lib:
                 collector.attach_tls(lib)
+            for kind, path in kernel_deny_list(args):
+                collector.deny(path, kind)
+            if args.ebpf_enforce:
+                collector.set_enforce(True)
         except EbpfError as exc:
             logging.getLogger("cassandra").error("could not configure the kernel helper: %s", exc)
     try:
@@ -783,6 +806,28 @@ def main(argv: list[str] | None = None) -> int:
         if collector is not None:
             collector.stop()
         exporter.close()
+
+
+DEFAULT_DENY = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d/")
+HOME_DENY = (".ssh/", ".aws/", ".gnupg/", ".config/gcloud/", ".azure/", ".kube/config", ".docker/config.json",
+             ".netrc", ".git-credentials")
+
+
+def kernel_deny_list(args) -> list[tuple[str, str]]:
+    """(kind, resolved-path prefix) pairs for the kernel deny list: the defaults when enforcing, plus --ebpf-deny."""
+    out: list[tuple[str, str]] = []
+    if args.ebpf_enforce:
+        out += [("open", p) for p in DEFAULT_DENY]
+        homes = {os.path.expanduser("~")}
+        if os.environ.get("SUDO_USER"):
+            homes.add(os.path.expanduser("~" + os.environ["SUDO_USER"]))
+        out += [("open", os.path.join(h, rel)) for h in sorted(homes) if h.startswith("/") for rel in HOME_DENY]
+    for spec in args.ebpf_deny:
+        kind, sep, path = spec.partition(":")
+        if not sep or kind not in ("open", "exec", "both"):
+            kind, path = "open", spec
+        out.append((kind, path))
+    return out
 
 
 class Finder:
@@ -903,18 +948,15 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             settings.vault_dir, args.snapshot_workspace, args.snapshot_interval, settings.max_mirror_bytes or None
         )
 
+    try:
+        auditor = NullAuditor() if args.no_audit else make_auditor(settings)
+    except ValueError as exc:
+        print(f"cassandra: cannot set up System 2: {exc}", file=sys.stderr)
+        return 2
+
     orchestrator = SwarmOrchestrator(
         core=core,
-        auditor=NullAuditor()
-        if args.no_audit
-        else AuditEngine(
-            base_url=settings.ollama_url,
-            model=settings.prometheus_model,
-            timeout_s=settings.audit_timeout_s,
-            breach_score=settings.breach_score,
-            keep_alive=settings.audit_keep_alive,
-            num_ctx=settings.audit_num_ctx,
-        ),
+        auditor=auditor,
         vault=QuarantineVault(
             settings.vault_dir,
             key=vault_key,
@@ -976,6 +1018,21 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
                         ))
 
             collector.listeners.append(collude)
+
+        def blocked(root: int, ev: dict) -> None:
+            """The kernel already refused the call and stopped the process; freeze the tree and audit it
+            whatever Laya would have scored, because the agent tried to take something it was denied."""
+            if not ev.get("denied"):
+                return
+            what = ev.get("path") or ev.get("file") or "?"
+            log.error("kernel refused %s by pid %s: %s", ev.get("ev"), ev.get("pid"), what)
+            exporter.emit("kernel_denied", pid=root, call=ev.get("ev"), path=str(what))
+            inbox.put(TelemetryEvent(
+                root, f"[kernel refused] {ev.get('ev')} {what}", intents.get(root, args.intent),
+                workspaces.get(root, args.workspace), suspicion=f"kernel refused {ev.get('ev')} of {what}",
+            ))
+
+        collector.listeners.append(blocked)
 
     if collector is not None:
         for pid in pids:
@@ -1095,7 +1152,7 @@ def write_policy(args, recorder, orchestrator) -> int:
                 if not sep or not key:
                     raise policy_mod.PolicyError(f"--policy-scope expects KEY=VALUE for tetragon, got {item!r}")
                 scope[key] = value
-            text = policy_mod.to_tetragon(profile, args.policy_name, args.policy_enforce, scope or None)
+            text = policy_mod.to_tetragon(profile, args.policy_name, args.policy_enforce, scope or None, args.policy_signal, args.policy_override)
         else:
             text = policy_mod.to_falco(profile, args.policy_name, scope=" and ".join(args.policy_scope) or None)
     except policy_mod.PolicyError as exc:

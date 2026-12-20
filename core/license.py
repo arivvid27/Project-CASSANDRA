@@ -5,6 +5,12 @@ private key (see ``tools/license_gen.py``). This module holds only the verificat
 checks the signature, the dates, an optional machine binding, a trial's 30-day clock, and the
 features the license grants.
 
+Open mode: a copy with no license, or whose license does not check out, still runs, with every
+feature and no agent cap, so a fresh clone or release works at once. A valid license is still read
+and honoured (its caps, its feature list, its expiry shown in the dashboard). Set
+``CASSANDRA_REQUIRE_LICENSE=1`` to restore the strict gate for a deployment that must have one. The
+legal terms in ``LICENSE`` apply either way; open mode is not a grant of anything beyond them.
+
 An offline check inside readable Python can be edited out by a determined developer; what it
 does guarantee is that nobody can *forge* a valid license without the vendor's private key.
 """
@@ -35,6 +41,17 @@ CLOCK_SKEW_S = 300
 STATE_WRITE_EVERY_S = 60
 DEFAULT_LICENSE_PATH = Path.home() / ".config" / "cassandra" / "license.json"
 
+REQUIRE_ENV = "CASSANDRA_REQUIRE_LICENSE"
+
+# The license an unlicensed copy runs under: everything on, no cap, never expires.
+OPEN_LICENSE = None  # defined below, after License
+
+
+def license_required() -> bool:
+    """True when the strict gate is on (``CASSANDRA_REQUIRE_LICENSE=1``): no valid license, no guard."""
+    return os.environ.get(REQUIRE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 # Shown on the lock screen. Put your contact details here (one string per line).
 CONTACT_LINES = ["[ contact information goes here ]"]
 
@@ -58,6 +75,12 @@ class License:
     max_agents: int | None
 
 
+OPEN_LICENSE = License(
+    id="open", type="open", licensee="open mode", contact="", issued=date(2000, 1, 1), expires=None,
+    trial_days=None, use_by=None, machine=None, features=frozenset(FEATURES), max_agents=None,
+)
+
+
 @dataclass(frozen=True)
 class Status:
     valid: bool
@@ -65,6 +88,7 @@ class Status:
     license: License | None = None
     expires_at: float | None = None  # epoch seconds when it stops being valid, None = never
     now: float = 0.0
+    open_mode: bool = False  # running without a (valid) license; ``reason`` says why
 
     @property
     def days_left(self) -> float | None:
@@ -268,6 +292,13 @@ def evaluate(
     return Status(True, "ok", lic, expires_at, now)
 
 
+def _open_or(status: Status) -> Status:
+    """Apply open mode: an invalid or missing license becomes the open license unless the gate is strict."""
+    if status.valid or license_required():
+        return status
+    return Status(True, status.reason, OPEN_LICENSE, None, status.now, open_mode=True)
+
+
 # -- process-wide active license -----------------------------------------------------------------
 
 _lock = threading.Lock()
@@ -290,15 +321,15 @@ def activate(path: Path | str | None = None, now: float | None = None) -> Status
     with _lock:
         if found is None:
             _text, _path = None, None
-            _last = Status(False, "no license file found", None, None, time.time() if now is None else now)
+            _last = _open_or(Status(False, "no license file found", None, None, time.time() if now is None else now))
             return _last
         try:
             _text, _path = found.read_text(), found
         except (OSError, ValueError) as exc:  # unreadable, a directory, or not text at all
             _text, _path = None, None
-            _last = Status(False, f"cannot read license: {exc}", None, None, time.time() if now is None else now)
+            _last = _open_or(Status(False, f"cannot read license: {exc}", None, None, time.time() if now is None else now))
             return _last
-        _last = evaluate(_text, now)
+        _last = _open_or(evaluate(_text, now))
         return _last
 
 
@@ -309,7 +340,7 @@ def current(now: float | None = None) -> Status:
         text = _text
     if text is None:
         return activate(now=now)
-    status = evaluate(text, now)
+    status = _open_or(evaluate(text, now))
     with _lock:
         _last = status
     return status
@@ -334,6 +365,8 @@ def check_agent_count(count: int) -> None:
 def summary(status: Status | None = None) -> str:
     """One short line for status bars and ``--license-info``."""
     st = status or current()
+    if st.open_mode:
+        return f"OPEN (no valid license: {st.reason}; all features, no agent cap)"
     if not st.valid or st.license is None:
         return f"UNLICENSED ({st.reason})"
     lic = st.license

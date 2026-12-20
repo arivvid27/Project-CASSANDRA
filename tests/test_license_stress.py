@@ -380,7 +380,7 @@ def issue(sb, name, *argv):
 
 
 def cassandra(sb, *argv, license=None, extra_env=None):
-    env = {**sb["env"], **(extra_env or {})}
+    env = {**sb["env"], "CASSANDRA_REQUIRE_LICENSE": "1", **(extra_env or {})}  # these tests are about the strict gate
     if license:
         env["CASSANDRA_LICENSE"] = str(license)
     return subprocess.run([sys.executable, str(sb["code"] / "main.py"), *map(str, argv)], env=env, cwd=sb["code"],

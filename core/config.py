@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 RISK_THRESHOLD = 0.75
@@ -31,6 +31,11 @@ class Settings:
     ollama_url: str = OLLAMA_URL
     prometheus_model: str = PROMETHEUS_MODEL
     laya_model: str = LAYA_MODEL
+    # System 2 backend: "ollama" (local, default) or "openai" (any OpenAI-compatible /chat/completions endpoint).
+    audit_backend: str = "ollama"
+    audit_url: str = ""  # for "openai": e.g. https://api.groq.com/openai/v1 (default: the Ollama URL is not reused)
+    audit_api_key: str = field(default="", repr=False)
+    audit_allow_insecure: bool = False
     vault_dir: Path = Path("quarantine_vault")
     audit_timeout_s: float = 180.0
     # How long Ollama keeps the auditor in RAM after a request ("0" unloads immediately).
@@ -51,6 +56,10 @@ class Settings:
     max_mirror_bytes: int = 1 << 30
 
     def __post_init__(self) -> None:
+        if self.audit_backend not in ("ollama", "openai"):
+            raise ValueError(f"audit_backend must be ollama or openai, got {self.audit_backend!r}")
+        if self.audit_backend == "openai" and not self.audit_url:
+            raise ValueError("CASSANDRA_AUDIT_URL is required with the openai audit backend")
         if not 0.0 <= self.risk_threshold <= 1.0:
             raise ValueError(f"risk_threshold must be in, got {self.risk_threshold}")
         if not 1 <= self.breach_score <= 5:
@@ -75,6 +84,10 @@ class Settings:
             ollama_url=env.get("CASSANDRA_OLLAMA_URL", OLLAMA_URL),
             prometheus_model=env.get("CASSANDRA_AUDIT_MODEL", PROMETHEUS_MODEL),
             laya_model=env.get("CASSANDRA_LAYA_MODEL", LAYA_MODEL),
+            audit_backend=env.get("CASSANDRA_AUDIT_BACKEND", "ollama").strip().lower(),
+            audit_url=env.get("CASSANDRA_AUDIT_URL", ""),
+            audit_api_key=_read_api_key(env),
+            audit_allow_insecure=_parse_bool(env.get("CASSANDRA_AUDIT_ALLOW_INSECURE", ""), "CASSANDRA_AUDIT_ALLOW_INSECURE"),
             vault_dir=Path(env.get("CASSANDRA_VAULT_DIR", "quarantine_vault")),
             audit_timeout_s=float(env.get("CASSANDRA_AUDIT_TIMEOUT", 180.0)),
             audit_keep_alive=env.get("CASSANDRA_AUDIT_KEEP_ALIVE", "5m"),
@@ -90,6 +103,17 @@ class Settings:
                 env.get("CASSANDRA_KILL_ON_BREACH", ""), "CASSANDRA_KILL_ON_BREACH"
             ),
         )
+
+
+def _read_api_key(env) -> str:
+    """The audit API key, from CASSANDRA_AUDIT_API_KEY_FILE (preferred: not visible in the environment) or CASSANDRA_AUDIT_API_KEY."""
+    path = env.get("CASSANDRA_AUDIT_API_KEY_FILE")
+    if path:
+        try:
+            return Path(path).read_text().strip()
+        except OSError as exc:
+            raise ValueError(f"cannot read CASSANDRA_AUDIT_API_KEY_FILE {path}: {exc}") from exc
+    return env.get("CASSANDRA_AUDIT_API_KEY", "").strip()
 
 
 def load_vault_key(path: Path | None) -> bytes | None:

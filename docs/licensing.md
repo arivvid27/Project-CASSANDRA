@@ -1,8 +1,26 @@
 # Licensing (offline)
 
-CASSANDRA refuses to run its guarding commands without a valid license file. The check needs no
-internet and no server: a license is a small JSON file signed with your private key, and every copy
-of CASSANDRA carries the matching public key.
+CASSANDRA runs without a license: a clone or a release starts in **open mode** (every feature, no agent
+cap). The licensing machinery is intact and optional. A license is a small JSON file signed with your
+private key, every copy carries the matching public key, and the check needs no internet and no server.
+
+| Situation | Result |
+|---|---|
+| No license file | open mode: runs, everything on |
+| Valid license | used as before: its feature list, agent cap, machine binding and expiry apply, the dashboard shows the licensee |
+| Invalid, expired, altered, wrong-machine or used-up trial license | open mode, with the reason shown by `--license-info` |
+| `CASSANDRA_REQUIRE_LICENSE=1` | the strict gate: no valid license, no guard (lock screen, exit code 4), exactly the old behaviour |
+
+Set `CASSANDRA_REQUIRE_LICENSE=1` in the service environment of any deployment that must refuse to run
+unlicensed (a commercial build, a customer-facing image). Evaluation itself (`license.evaluate`) is
+unchanged and always strict; open mode is applied on top of it in `activate`/`current`.
+
+Open mode is a technical default. It does not change the legal terms in `LICENSE`: the sections below on
+institutions and the free tier describe what the terms require, and a license file is still how a grant is
+delivered. Note that `LICENSE` says institutional use needs a written license first; if you now want that
+to read differently, change `LICENSE`, not just the code.
+
+The rest of this page describes the strict gate.
 
 This is a *technical* lock layered on the legal terms in `LICENSE` (Business Source License 1.1).
 Have a lawyer make sure the two say the same thing; the institution wording in `LICENSE` (item 4) has not been reviewed by one.
@@ -32,7 +50,7 @@ grant is delivered:
 Individuals covered by the personal free tier also need a license file before the software will
 run; issue one the same way (or a trial) when they ask.
 
-## What it can and cannot do
+## What the strict gate can and cannot do
 
 | | |
 |---|---|

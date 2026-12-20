@@ -78,9 +78,13 @@ exit code is `1`, because a policy learned from a run that did something unsafe 
 | Tetragon `TracingPolicy` | binaries executed, directories read or written, external addresses connected to | `security_bprm_check`, `security_file_permission` and `tcp_connect` selectors that match anything *outside* the profile |
 | Falco rules | the same | Three rules (unexpected exec, write, connection), scoped to the agent's process name |
 
-Tetragon policies **audit by default** (action `Post`: events only, nothing is killed). `--policy-enforce`
-switches to `Sigkill` and requires `--policy-scope KEY=VALUE` (pod labels), so the policy cannot kill unrelated
-processes on the node. For Falco, `--policy-scope` takes a Falco condition if the default (the agent's process
+Tetragon policies **audit by default** (action `Post`: events only, nothing is signalled). `--policy-enforce`
+sends `SIGSTOP` (19) to the offending process from inside the kernel (`--policy-signal SIGKILL` to kill instead) and
+requires `--policy-scope KEY=VALUE` (pod labels), so the policy cannot signal unrelated processes on the node.
+SIGSTOP freezes the process where it stands, so its memory is kept for forensics, and with `--source tetragon`
+CASSANDRA then freezes the rest of the tree, scores and audits. Note that a signal is delivered when the thread
+returns to user mode: the call that triggered it may still complete. `--policy-override` adds an `Override` action
+that makes the hooked call fail with `EPERM` (the node's kernel needs `CONFIG_BPF_KPROBE_OVERRIDE`). For Falco, `--policy-scope` takes a Falco condition if the default (the agent's process
 name) is too broad.
 
 Read what you are given: benign runtime paths (`/usr`, libraries, `__pycache__`) are left out, a directory is

@@ -73,7 +73,7 @@ jobs:
           set -eux
           mkdir /tmp/unpack && tar -xzf dist/cassandra-*.tar.gz -C /tmp/unpack
           cd /tmp/unpack/cassandra-*
-          test -x cassandra && test -f bin/cassandra-ebpf && test -f bin/cassandra.bpf.o
+          test -x cassandra && test -f bin/cassandra-ebpf && test -f bin/cassandra.bpf.o && test -f bin/cassandra-hard.bpf.o
           sudo setcap cap_bpf,cap_perfmon+ep bin/cassandra-ebpf
           getcap bin/cassandra-ebpf | grep -q cap_bpf,cap_perfmon
           ./cassandra --help > /dev/null

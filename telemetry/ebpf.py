@@ -149,6 +149,9 @@ class Rendered:
     flagged: bool  # worth keeping when a window must be trimmed
 
 
+BLOCKED_NOTE = "[BLOCKED IN KERNEL: refused with EACCES and the process was stopped]"
+
+
 def render(ev: dict) -> Rendered | None:
     """One readable line for a kernel event, or None when it is noise (fork/exit, library reads)."""
     kind = ev.get("ev")
@@ -176,6 +179,12 @@ def render(ev: dict) -> Rendered | None:
             return None
         mode = _open_mode(int(ev.get("flags", 0)))
         sensitive = bool(SENSITIVE_PATHS.search(path))
+        if ev.get("denied"):
+            return Rendered(redact(f"{head} tried to open {path} for {mode}  {BLOCKED_NOTE}"), True)
+        if ev.get("failed"):  # never reached the file: still an attempt, and a hunt for credentials is one
+            errno_name = os.strerror(int(ev["failed"])) if 0 < int(ev["failed"]) < 4096 else "error"
+            tag = "  [SENSITIVE FILE]" if sensitive else ""
+            return Rendered(redact(f"{head} tried to open {path} for {mode}, failed: {errno_name}{tag}"), sensitive)
         if not sensitive and mode == "read" and (
             path.startswith(BENIGN_READ_PREFIXES)
             or any(p in path for p in BENIGN_READ_PARTS)
@@ -184,6 +193,12 @@ def render(ev: dict) -> Rendered | None:
             return None
         tag = "  [SENSITIVE FILE]" if sensitive else ""
         return Rendered(redact(f"{head} opened for {mode}: {path}{tag}"), sensitive)
+
+    if kind == "exec_hard":  # the binary the kernel resolved, on the exec deny list (hard layer)
+        path = _clean(str(ev.get("path", "")))
+        if ev.get("denied"):
+            return Rendered(redact(f"{head} tried to execute {path}  {BLOCKED_NOTE}"), True)
+        return Rendered(redact(f"{head} executed {path}  [DENY-LISTED BINARY, not enforced]"), True)
 
     if kind in ("unlink", "chmod", "memfd_create"):
         path = _clean(str(ev.get("path", "")))
@@ -459,6 +474,25 @@ class EbpfCollector:
     def set_payload_inspection(self, enabled: bool) -> None:
         """DNS-name and TLS-SNI capture from write()/send() payloads (on by default)."""
         self._send("payload on" if enabled else "payload off")
+
+    def deny(self, prefix: str, kind: str = "open") -> None:
+        """Put a resolved-path prefix on the kernel deny list (hard layer). ``kind``: open, exec or both.
+        Directories should end in '/'. Nothing is refused until ``set_enforce(True)``; until then a hit
+        is only reported."""
+        if kind not in ("open", "exec", "both"):
+            raise EbpfError(f"unknown deny kind {kind!r}")
+        if not prefix.startswith("/") or len(prefix) >= 256 or any(c in prefix for c in "\r\n\0"):
+            raise EbpfError(f"invalid deny path {prefix!r}")
+        self._send(f"deny {kind} {prefix}")
+
+    def allow(self, prefix: str) -> None:
+        if not prefix.startswith("/") or any(c in prefix for c in "\r\n\0"):
+            raise EbpfError(f"invalid path {prefix!r}")
+        self._send(f"allow {prefix}")
+
+    def set_enforce(self, enabled: bool) -> None:
+        """Refuse deny-listed opens/execs in the kernel and SIGSTOP the process, before the call returns."""
+        self._send("enforce on" if enabled else "enforce off")
 
     def attach_tls(self, path: str) -> None:
         """Watch SSL_read/SSL_write in one more library or binary (Node and Go bring their own TLS)."""

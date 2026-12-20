@@ -1,6 +1,6 @@
 # CASSANDRA on a standalone Docker host.
 #
-#   cp your-license.json deploy/docker/license.json
+#   (optional) cp your-license.json deploy/docker/license.json   # without one it runs in open mode
 #   CASSANDRA_MATCH_CMD='my-agent|langgraph run' docker compose -f deploy/docker/docker-compose.yml up -d --build
 #   docker compose -f deploy/docker/docker-compose.yml logs -f        # JSON events (CASSANDRA_EXPORT=stdout)
 #
@@ -56,7 +56,7 @@ services:
 
     volumes:
       - cassandra-data:/var/lib/cassandra                        # vault + license/trial state: keep it
-      - ./license.json:/etc/cassandra/license.json:ro
+      # - ./license.json:/etc/cassandra/license.json:ro                  # optional: uncomment to use a license file (else open mode)
       - /sys/kernel/btf:/sys/kernel/btf:ro                       # kernel type info (future CO-RE probes; harmless today)
       - /sys/fs/cgroup:/sys/fs/cgroup:ro                         # attribute processes to containers
       - /sys/kernel/tracing:/sys/kernel/tracing:ro               # the helper attaches syscall tracepoints through tracefs

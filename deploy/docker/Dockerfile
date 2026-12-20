@@ -48,7 +48,7 @@ LABEL org.opencontainers.image.title="CASSANDRA" \
 RUN apt-get update && apt-get install -y --no-install-recommends libbpf1 libelf1 zlib1g libcap2-bin ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=app /out/main.dist/ /opt/cassandra/
-COPY --from=ebpf /src/ebpf/build/cassandra-ebpf /src/ebpf/build/cassandra.bpf.o /opt/cassandra/bin/
+COPY --from=ebpf /src/ebpf/build/cassandra-ebpf /src/ebpf/build/cassandra.bpf.o /src/ebpf/build/cassandra-hard.bpf.o /opt/cassandra/bin/
 RUN chmod 0750 /opt/cassandra/bin/cassandra-ebpf \
     && setcap cap_bpf,cap_perfmon+ep /opt/cassandra/bin/cassandra-ebpf \
     && ln -s /opt/cassandra/cassandra /usr/local/bin/cassandra \

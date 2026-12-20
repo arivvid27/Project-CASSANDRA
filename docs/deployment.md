@@ -164,6 +164,7 @@ cassandra-<version>-linux-<arch>/
 ├── cassandra                 # the compiled supervisor (Nuitka --standalone) and its libraries
 ├── bin/cassandra-ebpf        # the kernel helper (mode 0750)
 ├── bin/cassandra.bpf.o       # the probes, found beside the helper
+├── bin/cassandra-hard.bpf.o  # the hard layer: hooks on kernel security functions (optional at run time)
 ├── install.sh  uninstall.sh
 ├── share/{deploy,docs,LICENSE,README.md}
 └── VERSION

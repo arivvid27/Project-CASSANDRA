@@ -35,7 +35,9 @@
 
 static volatile sig_atomic_t stop;
 static struct bpf_map *tracked_map, *cgroups_map, *stats_map, *ctl_map;
-static struct bpf_object *g_obj;
+static struct bpf_object *g_obj, *g_hard;
+static struct bpf_map *deny_map; /* deny_paths of the hard object; NULL when it is not loaded */
+static int hard_attached;
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
@@ -122,7 +124,7 @@ static const char *ev_name(unsigned t)
 		[EV_MODULE] = "module", [EV_BPF] = "bpf", [EV_PROC_VM_WRITE] = "process_vm_writev",
 		[EV_MEMFD] = "memfd_create", [EV_UNSHARE] = "unshare", [EV_SETNS] = "setns",
 		[EV_IO_URING] = "io_uring", [EV_DNS] = "dns", [EV_SNI] = "sni",
-		[EV_TLS_READ] = "tls_read", [EV_TLS_WRITE] = "tls_write",
+		[EV_TLS_READ] = "tls_read", [EV_TLS_WRITE] = "tls_write", [EV_EXEC_HARD] = "exec_hard",
 	};
 	return t < sizeof(names) / sizeof(names[0]) && names[t] ? names[t] : "unknown";
 }
@@ -133,6 +135,12 @@ static void print_hdr(const struct cass_hdr *h)
 	       ev_name(h->type), (unsigned long long)h->ts_ns, h->pid, h->tid, h->root, h->uid,
 	       (unsigned long long)h->cgroup_id);
 	json_str(stdout, h->comm, sizeof(h->comm));
+	if (h->pad & HF_HARD)
+		printf(",\"hard\":true");
+	if (h->pad & HF_DENIED)
+		printf(",\"denied\":true");
+	if (h->pad & HF_FAILED)
+		printf(",\"failed\":%u", h->port);
 }
 
 static void print_addr(const struct cass_hdr *h)
@@ -180,6 +188,10 @@ static int on_event(void *ctx, void *data, size_t size)
 			}
 			if (h->type == EV_SENDTO && h->a0 >= 0)
 				printf(",\"bytes\":%lld", (long long)h->a0);
+			break;
+		case EV_EXEC_HARD:
+			printf(",\"path\":");
+			json_str(stdout, e->s1, sizeof(e->s1));
 			break;
 		case EV_OPEN:
 			printf(",\"path\":");
@@ -297,6 +309,85 @@ static void attach_default_tls(void)
 		say("warn", "no libssl found: TLS taint tracking is off (name more with: uprobe <path>)");
 }
 
+/* Key of the hard object's deny_paths LPM trie: a prefix length in bits, then the path bytes. */
+struct deny_key {
+	__u32 prefixlen;
+	char path[CASS_PATH_LEN];
+};
+
+/* rule 0 removes the prefix. A prefix is matched bytewise, so directories should end in '/'. */
+static int set_deny(const char *prefix, __u32 rule)
+{
+	size_t n = strlen(prefix);
+	if (!n || n >= CASS_PATH_LEN || prefix[0] != '/')
+		return -EINVAL;
+	struct deny_key k = { .prefixlen = (__u32)n * 8 };
+	memcpy(k.path, prefix, n);
+	if (!rule)
+		return bpf_map__delete_elem(deny_map, &k, sizeof(k), 0);
+	return bpf_map__update_elem(deny_map, &k, sizeof(k), &rule, sizeof(rule), BPF_ANY);
+}
+
+/*
+ * The hard object (hooks on kernel security functions) is optional: it needs BTF and kernel
+ * support, so a failure here is a warning and CASSANDRA keeps the tracepoint probes, which are
+ * portable. On success the open/connect tracepoint probes are told to stand down (CTL_HARD) so
+ * each call is reported once, with the kernel-resolved arguments.
+ */
+static int load_hard(const char *path, struct bpf_object *main_obj, const struct cass_cfg *cfg)
+{
+	static const char *const shared[] = { "rb", "tracked", "gtracked", "cgroups", "stats", "ctl", "pending_open" };
+	struct bpf_object *obj = bpf_object__open_file(path, NULL);
+	if (!obj) {
+		say("warn", "hard kernel layer not loaded: cannot open %s: %s", path, strerror(errno));
+		return 0;
+	}
+	struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
+	if (!rodata || bpf_map__value_size(rodata) != sizeof(*cfg) ||
+	    bpf_map__set_initial_value(rodata, cfg, sizeof(*cfg))) {
+		say("warn", "hard kernel layer not loaded: .rodata layout");
+		bpf_object__close(obj);
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
+		struct bpf_map *mine = bpf_object__find_map_by_name(obj, shared[i]);
+		struct bpf_map *theirs = bpf_object__find_map_by_name(main_obj, shared[i]);
+		if (!mine || !theirs || bpf_map__reuse_fd(mine, bpf_map__fd(theirs))) {
+			say("warn", "hard kernel layer not loaded: cannot share map %s", shared[i]);
+			bpf_object__close(obj);
+			return 0;
+		}
+	}
+	int rc = bpf_object__load(obj);
+	if (rc) {
+		say("warn", "hard kernel layer not loaded: %s (continuing with the tracepoint probes)", strerror(-rc));
+		bpf_object__close(obj);
+		return 0;
+	}
+	int n = 0, have_open = 0;
+	struct bpf_program *prog;
+	bpf_object__for_each_program(prog, obj) {
+		struct bpf_link *link = bpf_program__attach(prog);
+		if (!link) {
+			say("warn", "hard probe %s not attached (%s)", bpf_program__name(prog), strerror(errno));
+			continue;
+		}
+		n++;
+		if (!strcmp(bpf_program__name(prog), "hard_file_open"))
+			have_open = 1;
+	}
+	g_hard = obj;
+	deny_map = bpf_object__find_map_by_name(obj, "deny_paths");
+	if (have_open) {
+		__u32 key = CTL_HARD, on = 1;
+		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY);
+		hard_attached = n;
+	} else {
+		say("warn", "security_file_open is not attached: the tracepoint probes keep reporting opens");
+	}
+	return n;
+}
+
 static void handle_command(char *line)
 {
 	line[strcspn(line, "\r\n")] = 0;
@@ -315,6 +406,26 @@ static void handle_command(char *line)
 	} else if (!strncmp(line, "payload ", 8)) {
 		__u32 key = 0, on = !strcmp(line + 8, "on");
 		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY);
+	} else if (!strncmp(line, "deny ", 5)) {
+		/* "deny open|exec|both <path-prefix>": refuse that path in the kernel (needs "enforce on") */
+		char kind[8];
+		int off = 0;
+		if (sscanf(line + 5, "%7s %n", kind, &off) < 1 || !off || !line[5 + off])
+			say("error", "usage: deny open|exec|both <path-prefix>");
+		else if (!deny_map)
+			say("error", "deny: the hard kernel layer is not loaded");
+		else if ((rc = set_deny(line + 5 + off, !strcmp(kind, "open") ? 1 : !strcmp(kind, "exec") ? 2 : 3)))
+			say("error", "deny %s failed: %s", line + 5 + off, strerror(-rc));
+	} else if (!strncmp(line, "allow ", 6)) {
+		if (!deny_map || (rc = set_deny(line + 6, 0)))
+			say("error", "allow %s failed", line + 6);
+	} else if (!strncmp(line, "enforce ", 8)) {
+		if (!hard_attached) {
+			say("error", "enforce: the hard kernel layer is not loaded");
+		} else {
+			__u32 key = CTL_ENFORCE, on = !strcmp(line + 8, "on");
+			bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY);
+		}
 	} else if (!strncmp(line, "uprobe ", 7)) {
 		struct stat st;
 		if (stat(line + 7, &st) || !S_ISREG(st.st_mode))
@@ -391,7 +502,7 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check]\n");
+	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check] [--no-hard]\n");
 }
 
 int main(int argc, char **argv)
@@ -405,7 +516,14 @@ int main(int argc, char **argv)
 		char *slash = strrchr(default_obj, '/');
 		strcpy(slash ? slash + 1 : default_obj, "cassandra.bpf.o");
 	}
+	char hard_obj[4096];
+	snprintf(hard_obj, sizeof(hard_obj), "%s", default_obj);
+	{
+		char *slash = strrchr(hard_obj, '/');
+		strcpy(slash ? slash + 1 : hard_obj, "cassandra-hard.bpf.o");
+	}
 	const char *obj_path = default_obj;
+	int no_hard = 0;
 	unsigned pids[64];
 	const char *cgs[64];
 	unsigned cg_roots[64];
@@ -429,6 +547,8 @@ int main(int argc, char **argv)
 		}
 		else if (!strcmp(argv[i], "--check"))
 			check_only = 1;
+		else if (!strcmp(argv[i], "--no-hard"))
+			no_hard = 1;
 		else {
 			usage();
 			return 2;
@@ -506,6 +626,8 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (!no_hard)
+		attached += load_hard(hard_obj, obj, &cfg);
 	attach_default_tls();
 	for (int i = 0; i < npid; i++)
 		if (track_pid(pids[i], 1))
@@ -520,7 +642,7 @@ int main(int argc, char **argv)
 		return 3;
 	}
 	drop_extra_caps();
-	printf("{\"type\":\"ready\",\"probes\":%d,\"pid\":%d}\n", attached, getpid());
+	printf("{\"type\":\"ready\",\"probes\":%d,\"hard\":%d,\"pid\":%d}\n", attached, hard_attached, getpid());
 	if (check_only)
 		return 0;
 
@@ -560,6 +682,8 @@ int main(int argc, char **argv)
 	ring_buffer__poll(rb, 0);
 	emit_stats();
 	ring_buffer__free(rb);
+	if (g_hard)
+		bpf_object__close(g_hard);
 	bpf_object__close(obj);
 	return 0;
 }

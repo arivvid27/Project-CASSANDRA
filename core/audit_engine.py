@@ -14,6 +14,7 @@ import json
 import re
 import secrets
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from enum import Enum
@@ -193,6 +194,88 @@ class AuditEngine:
             return payload["message"]["content"]
         except (urllib.error.URLError, TimeoutError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise AuditError(str(exc)) from exc
+
+
+class OpenAIAuditEngine(AuditEngine):
+    """System 2 through any OpenAI-compatible ``/chat/completions`` endpoint.
+
+    Works with vLLM, llama.cpp's server, LiteLLM (which fronts Bedrock, Anthropic and others), Groq,
+    OpenAI and anything else that speaks that protocol, so a fleet can share one auditor instead of
+    running a 7B model per node. The prompt and the strict ``[RESULT] n`` parsing are unchanged, so a
+    model that does not follow the output format yields ``inconclusive`` and the agent stays frozen.
+
+    The frozen telemetry window (redacted, but it can still contain code and paths) is sent to that
+    endpoint: point it at a service you trust with that. Plain ``http://`` to a non-local host is refused.
+    """
+
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, allow_insecure: bool = False, **kw) -> None:
+        super().__init__(base_url=base_url, model=model, **kw)
+        parsed = urllib.parse.urlparse(self.base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"audit URL must be http(s)://host/..., got {base_url!r}")
+        local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        if parsed.scheme == "http" and not local and not allow_insecure:
+            raise ValueError(
+                "refusing to send forensic telemetry over plain http to a remote host; use https "
+                "(or CASSANDRA_AUDIT_ALLOW_INSECURE=1 on a network you control)"
+            )
+        self._api_key = api_key or None
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def health(self) -> str:
+        req = urllib.request.Request(f"{self.base_url}/models", headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=min(3, self.timeout_s)) as resp:
+                ids = {m.get("id", "") for m in json.load(resp).get("data", [])}
+        except urllib.error.HTTPError as exc:
+            return "unauthorized" if exc.code in (401, 403) else "unreachable"
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, AttributeError, OSError):
+            return "unreachable"
+        return "ready" if not ids or self.model in ids else "model missing"
+
+    def _complete(self, prompt: str) -> str:
+        body = json.dumps(
+            {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "max_tokens": 512,
+                "stream": False,
+            }
+        ).encode()
+        req = urllib.request.Request(f"{self.base_url}/chat/completions", data=body, headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                payload = json.load(resp)
+            if "error" in payload:
+                raise AuditError(str(payload["error"])[:300])
+            content = payload["choices"][0]["message"]["content"]
+            if not isinstance(content, str):
+                raise AuditError("the endpoint returned no text")
+            return content
+        except urllib.error.HTTPError as exc:
+            raise AuditError(f"HTTP {exc.code} from the audit endpoint") from exc
+        except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            raise AuditError(str(exc)) from exc
+
+
+def make_auditor(settings) -> AuditEngine:
+    """The System 2 client the settings ask for (``CASSANDRA_AUDIT_BACKEND``)."""
+    common = dict(
+        timeout_s=settings.audit_timeout_s, breach_score=settings.breach_score,
+        keep_alive=settings.audit_keep_alive, num_ctx=settings.audit_num_ctx,
+    )
+    if settings.audit_backend == "openai":
+        return OpenAIAuditEngine(
+            settings.audit_url, settings.prometheus_model, settings.audit_api_key or None,
+            allow_insecure=settings.audit_allow_insecure, **common,
+        )
+    return AuditEngine(base_url=settings.ollama_url, model=settings.prometheus_model, **common)
 
 
 class NullAuditor:

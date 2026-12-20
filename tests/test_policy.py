@@ -61,8 +61,15 @@ def test_enforcing_requires_a_scope_and_uses_sigkill():
         to_tetragon(p, "a", enforce=True)
     doc = yaml.safe_load(to_tetragon(p, "a", enforce=True, scope={"app": "agent"}))
     assert doc["spec"]["podSelector"]["matchLabels"] == {"app": "agent"}
-    actions = {s["matchActions"][0]["action"] for k in doc["spec"]["kprobes"] for s in k["selectors"]}
-    assert actions == {"Sigkill"}
+    for k in doc["spec"]["kprobes"]:  # the default freezes in the kernel and keeps memory for forensics
+        assert k["selectors"][0]["matchActions"] == [{"action": "Signal", "argSig": 19}]
+    killed = yaml.safe_load(to_tetragon(p, "a", enforce=True, scope={"app": "agent"}, signal="SIGKILL"))
+    assert killed["spec"]["kprobes"][0]["selectors"][0]["matchActions"] == [{"action": "Sigkill"}]
+    blocked = yaml.safe_load(to_tetragon(p, "a", enforce=True, scope={"app": "agent"}, override=True))
+    assert blocked["spec"]["kprobes"][0]["selectors"][0]["matchActions"] == [
+        {"action": "Signal", "argSig": 19}, {"action": "Override", "argError": -1}]
+    with pytest.raises(PolicyError):
+        to_tetragon(p, "a", enforce=True, scope={"a": "b"}, signal="SIGHUP")
 
 
 def test_no_peers_means_any_external_connection_is_a_deviation():

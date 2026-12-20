@@ -81,7 +81,7 @@ say "Configuration and state"
 install -d -o root -g "$SVC_USER" -m 0750 /etc/cassandra
 [ -e /etc/cassandra/cassandra.env ] || install -o root -g "$SVC_USER" -m 0640 "$SHARE/cassandra.env" /etc/cassandra/cassandra.env
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0700 /var/lib/cassandra /var/lib/cassandra/vault /var/lib/cassandra/state
-[ -e /etc/cassandra/license.json ] || warn "no license yet: copy yours to /etc/cassandra/license.json (cassandra --license-info checks it)"
+[ -e /etc/cassandra/license.json ] || echo "note: no license file; running in open mode (all features). To use one: /etc/cassandra/license.json (cassandra --license-info checks it)"
 
 if [ "$INSTALL_SERVICE" = 1 ]; then
     say "systemd unit"
@@ -115,7 +115,7 @@ say "Installed $(cat "$PREFIX/VERSION" 2>/dev/null || echo cassandra)"
 cat <<NEXT
 
 Next steps
-  1. License:   cp your-license.json /etc/cassandra/license.json && chgrp $SVC_USER /etc/cassandra/license.json && chmod 0640 /etc/cassandra/license.json
+  1. License (optional, open mode runs without): cp your-license.json /etc/cassandra/license.json && chgrp $SVC_USER /etc/cassandra/license.json && chmod 0640 /etc/cassandra/license.json
                 cassandra --machine-id        # the id to send for a machine-bound license
   2. Configure: edit /etc/cassandra/cassandra.env (CASSANDRA_MATCH_CMD: which processes to guard)
   3. Vault:     sudo -u $SVC_USER env CASSANDRA_VAULT_DIR=/var/lib/cassandra/vault cassandra --init-vault   # optional, encrypts incidents

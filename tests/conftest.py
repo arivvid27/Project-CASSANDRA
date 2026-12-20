@@ -1,6 +1,8 @@
-"""Every test runs under a valid, all-features license issued by a throwaway key.
+"""Every test runs under a valid, all-features license issued by a throwaway key, with the strict gate on.
 
-The real product refuses to run without one; tests exercise that same path instead of a bypass.
+The product runs in open mode without a license; the tests turn on CASSANDRA_REQUIRE_LICENSE so they
+exercise the signed-license path (and its refusals) rather than the open fallback. tests/test_open_mode.py
+switches it back off.
 """
 
 import sys
@@ -46,6 +48,7 @@ def licensed(tmp_path, monkeypatch):
     private = Ed25519PrivateKey.generate()
     monkeypatch.setattr(license_pubkey, "PUBLIC_KEY_HEX", _public_hex(private))
     monkeypatch.setenv("CASSANDRA_STATE_DIR", str(tmp_path / "lic-state"))
+    monkeypatch.setenv(lic.REQUIRE_ENV, "1")
     monkeypatch.setattr(lic, "DEFAULT_LICENSE_PATH", tmp_path / "no-default-license.json")
     lic.reset_for_tests()
 

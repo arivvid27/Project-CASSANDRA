@@ -162,12 +162,39 @@ def _allowed_dirs(profile: Profile, writes: bool) -> set[str]:
     return {d for d in dirs if d not in sens}  # never allow a directory only because a secret lives there
 
 
-def to_tetragon(profile: Profile, name: str = "agent", enforce: bool = False, scope: dict[str, str] | None = None) -> str:
-    """A Tetragon ``TracingPolicy`` denying exec, file and network access outside the profile."""
+SIGNALS = {"SIGSTOP": 19, "SIGKILL": 9}
+
+
+def to_tetragon(
+    profile: Profile,
+    name: str = "agent",
+    enforce: bool = False,
+    scope: dict[str, str] | None = None,
+    signal: str = "SIGSTOP",
+    override: bool = False,
+) -> str:
+    """A Tetragon ``TracingPolicy`` denying exec, file and network access outside the profile.
+
+    Enforcing sends ``signal`` to the offending process from inside the kernel. SIGSTOP (the default)
+    freezes it where it stands, which keeps its memory for forensics and leaves the decision to CASSANDRA
+    (run with ``--source tetragon``). A signal is delivered when the thread returns to user mode, so the
+    triggering call may still complete; ``override`` also makes the hooked call fail with EPERM (needs
+    CONFIG_BPF_KPROBE_OVERRIDE on the node).
+    """
     if enforce and not scope:
-        raise PolicyError("enforcing needs --policy-scope key=value (pod labels), so the policy cannot kill unrelated processes")
-    action = "Sigkill" if enforce else "Post"
-    out = [_header(profile, f"Mode: {'ENFORCE (Sigkill)' if enforce else 'audit (Post): events only, nothing is killed'}")]
+        raise PolicyError("enforcing needs --policy-scope key=value (pod labels), so the policy cannot signal unrelated processes")
+    if signal not in SIGNALS:
+        raise PolicyError(f"signal must be one of {', '.join(SIGNALS)}")
+    if not enforce:
+        actions = ["      - action: Post"]
+        mode = "audit (Post): events only, nothing is signalled"
+    else:
+        actions = ["      - action: Sigkill"] if signal == "SIGKILL" else [
+            "      - action: Signal", f"        argSig: {SIGNALS[signal]}"]
+        if override:
+            actions += ["      - action: Override", "        argError: -1"]
+        mode = f"ENFORCE ({signal}{' + Override EPERM' if override else ''})"
+    out = [_header(profile, f"Mode: {mode}")]
     out += ["apiVersion: cilium.io/v1alpha1", "kind: TracingPolicy", "metadata:", f"  name: {_y('cassandra-' + _slug(name))}", "spec:"]
     if scope:
         out += ["  podSelector:", "    matchLabels:", *[f"      {_y(k)}: {_y(v)}" for k, v in sorted(scope.items())]]
@@ -176,7 +203,7 @@ def to_tetragon(profile: Profile, name: str = "agent", enforce: bool = False, sc
     def selector(operator: str, values, arg_index: int = 0) -> list[str]:
         return [
             "    selectors:", "    - matchArgs:", f"      - index: {arg_index}", f"        operator: {_y(operator)}",
-            "        values:", _items(values, 8), "      matchActions:", f"      - action: {action}",
+            "        values:", _items(values, 8), "      matchActions:", *actions,
         ]
 
     if profile.execs:

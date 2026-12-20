@@ -59,10 +59,12 @@ struct {
 	__type(value, u64);
 } stats SEC(".maps");
 
-/* ctl[0]: inspect write()/send payloads for DNS queries and TLS SNI (the loader sets it; "payload off" clears it). */
+/* ctl[CTL_PAYLOAD]: inspect write()/send payloads for DNS queries and TLS SNI (the loader sets it; "payload off"
+ * clears it). ctl[CTL_HARD]: cassandra-hard.bpf.o is attached, so the open and connect probes below stand down
+ * (it sees the same calls with kernel-resolved arguments). ctl[CTL_ENFORCE] belongs to the hard object. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, CTL_MAX);
 	__type(key, u32);
 	__type(value, u32);
 } ctl SEC(".maps");
@@ -312,8 +314,60 @@ int on_execveat(struct sys_enter_ctx *ctx)
 
 /* ---- files ------------------------------------------------------------------------------ */
 
+/*
+ * With the hard layer attached, opens are reported by security_file_open with the resolved path. An
+ * open that fails earlier (no such file, permission denied on the directory) never gets there, yet
+ * an agent hunting for credential files that are not there is exactly what we want to see. So the
+ * entry probe parks its event here; the hard hook deletes it when the open really happens; the exit
+ * probe emits whatever is still parked, i.e. the failed attempts. One report per open either way.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, struct cass_event);
+} pending_open SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cass_event);
+} open_scratch SEC(".maps");
+
+static __always_inline int hard_active(void)
+{
+	u32 key = CTL_HARD, *v = bpf_map_lookup_elem(&ctl, &key);
+	return v && *v;
+}
+
+static __always_inline int benign_path(const char *p);
+
+static __always_inline int park_open(const char *filename, long flags, long mode)
+{
+	u32 zero = 0, pid, tid, root;
+	struct cass_event *e = bpf_map_lookup_elem(&open_scratch, &zero);
+	if (!e || !resolve(&pid, &tid, &root))
+		return 0;
+	__builtin_memset(&e->h, 0, sizeof(e->h));
+	fill_hdr(&e->h, EV_OPEN, pid, tid, root);
+	e->s1[0] = 0;
+	e->s2[0] = 0;
+	bpf_probe_read_user_str(e->s1, sizeof(e->s1), filename);
+	e->h.a0 = flags;
+	e->h.a1 = mode;
+	e->h.pad = HF_FAILED;
+	if ((flags & O_ACCMODE) == 0 && !(flags & (O_CREAT | O_TRUNC)) && benign_path(e->s1))
+		return 0;
+	u64 id = bpf_get_current_pid_tgid();
+	bpf_map_update_elem(&pending_open, &id, e, BPF_ANY);
+	return 0;
+}
+
 static __always_inline int do_open(const char *filename, long flags, long mode)
 {
+	if (hard_active())
+		return park_open(filename, flags, mode);
 	struct cass_event *e = begin(EV_OPEN, 0);
 	if (!e)
 		return 0;
@@ -348,6 +402,57 @@ int on_openat2(struct sys_enter_ctx *ctx)
 	bpf_probe_read_user(&how, sizeof(how), (void *)ctx->args[2]);
 	return do_open((const char *)ctx->args[1], how.flags, how.mode);
 }
+
+struct sys_exit_ctx {
+	u64 common;
+	int nr;
+	int pad;
+	long ret;
+};
+
+/* The open ended: if its parked event is still there, the kernel never reached security_file_open. */
+static __always_inline int open_exit(long ret)
+{
+	u64 id = bpf_get_current_pid_tgid();
+	struct cass_event *e = bpf_map_lookup_elem(&pending_open, &id);
+	if (!e)
+		return 0;
+	if (ret < 0) { /* failed: report the attempt */
+		struct cass_event *out = bpf_ringbuf_reserve(&rb, sizeof(*out), 0);
+		if (out) {
+			__builtin_memcpy(out, e, sizeof(*out));
+			out->h.port = (u16)(-ret);
+			bpf_ringbuf_submit(out, 0);
+			bump(STAT_EMITTED);
+		} else {
+			bump(STAT_DROPPED);
+		}
+	}
+	/* ret >= 0 with the event still parked: the hard hook was not there to claim it (not attached
+	 * for this call, e.g. a path it did not handle). Report it as an ordinary open. */
+	else {
+		struct cass_event *out = bpf_ringbuf_reserve(&rb, sizeof(*out), 0);
+		if (out) {
+			__builtin_memcpy(out, e, sizeof(*out));
+			out->h.pad = 0;
+			bpf_ringbuf_submit(out, 0);
+			bump(STAT_EMITTED);
+		} else {
+			bump(STAT_DROPPED);
+		}
+	}
+	bpf_map_delete_elem(&pending_open, &id);
+	return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_openat")
+int on_openat_exit(struct sys_exit_ctx *ctx) { return open_exit(ctx->ret); }
+
+SEC("tracepoint/syscalls/sys_exit_open")
+int on_open_exit(struct sys_exit_ctx *ctx) { return open_exit(ctx->ret); }
+
+SEC("tracepoint/syscalls/sys_exit_openat2")
+int on_openat2_exit(struct sys_exit_ctx *ctx) { return open_exit(ctx->ret); }
 
 static __always_inline int one_path(u16 type, const char *path, long a0)
 {
@@ -396,6 +501,8 @@ int on_renameat2(struct sys_enter_ctx *ctx) { return two_paths(EV_RENAME, (const
 
 static __always_inline int sock_event(u16 type, const void *uaddr, u32 len, long a0)
 {
+	if (type == EV_CONNECT && hard_active())
+		return 0; /* security_socket_connect reports it from the kernel's own copy of the address */
 	struct cass_event *e = begin(type, 0);
 	if (!e)
 		return 0;

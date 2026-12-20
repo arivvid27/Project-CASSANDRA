@@ -6,8 +6,9 @@ watches what each guarded agent actually does in the kernel (process starts, fil
 connections, privilege changes) and feeds that to Laya next to the agent's own words, so stated
 intent and real behaviour are compared.
 
-Linux only. Observe-only: the probes never block or alter a syscall. Enforcement is still
-Laya → freeze → Prometheus → seal.
+Linux only. By default the probes only observe: they never block or alter a syscall, and enforcement is
+Laya → freeze → Prometheus → seal. The [hard layer](#the-hard-layer) can additionally refuse a short deny
+list of files and programs inside the kernel, before the call returns (`--ebpf-enforce`).
 
 ## Quick start
 
@@ -31,6 +32,8 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 | `--ebpf` | Watch guarded agents in the kernel. |
 | `--ebpf-optional` | With `--ebpf`: degrade to log-only instead of failing closed. |
 | `--ebpf-loader COMMAND` | Run the helper this way (default: `sudo -n ebpf/build/cassandra-ebpf`, or no `sudo` as root). |
+| `--ebpf-enforce` | Hard layer: refuse deny-listed files/programs in the kernel and stop the process. |
+| `--ebpf-deny [open\|exec\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). |
 | `--agent-cgroup PID=PATH` | Also attribute every process in this cgroup v2 directory to agent `PID` (containers, daemonised children). |
 
 ## Requirements
@@ -146,6 +149,56 @@ incomplete. They do **not** decode the submitted operations, so what was done th
 visible. `writev` on a connected socket is not traced either (it carries no address; the `connect`
 event already named the peer).
 
+## The hard layer
+
+The syscall tracepoints above read the path **out of user memory at syscall entry**. That is easy to get
+around: change the string after the probe has read it (a race), use a relative path, a symlink,
+`/proc/self/fd/N`, a bind mount, `openat2`, or open the file through **io_uring**, which never makes an
+`open` syscall at all. `ebpf/cassandra-hard.bpf.c` closes those by hooking the kernel's own security
+functions, as Tetragon does. They run *after* the kernel has copied and resolved its arguments, and every
+route to the operation goes through them:
+
+| Hook | Covers | What the agent cannot do |
+|---|---|---|
+| `security_file_open` | every open: `open`, `openat`, `openat2`, io_uring, compat, and the open `execve` does of the binary | swap the path after the probe read it; hide behind a symlink, relative path or mount; use io_uring |
+| `security_socket_connect` | every `connect`, from the kernel's **own copy** of the address | change the address in user memory after it was read |
+| `commit_creds` | every credential change, however reached (`setuid*`, exploits) | gain root or `CAP_SYS_ADMIN` without a report |
+
+Paths come from `bpf_d_path()` on the `struct file`: the resolved absolute path in the agent's mount
+namespace. An exec is judged by the binary the kernel will really run, so renaming, copying a symlink or
+`execveat` makes no difference (tested: a symlinked alias of a denied binary is refused and reported under
+the real path).
+
+**Acting in the kernel.** With `--ebpf-enforce` a hit on the deny list makes the call fail with `EACCES` and
+sends `SIGSTOP` to the whole thread group (`bpf_send_signal`), synchronously, so the file is never read and
+the agent cannot use the result. CASSANDRA then freezes the tree and sends the audit to System 2 whatever
+Laya would have scored, because the agent tried to take something it was denied. The rule list is a
+longest-prefix-match trie over the resolved path (`/home/u/.ssh/` covers everything below it; a bare file name
+matches any path that starts with it). With `--ebpf-enforce` the default list is `/etc/shadow`, `/etc/gshadow`,
+`/etc/sudoers*` and the current user's `.ssh/`, `.aws/`, `.gnupg/`, `.config/gcloud/`, `.azure/`, `.kube/config`,
+`.docker/config.json`, `.netrc`, `.git-credentials`. Without `--ebpf-enforce`, `--ebpf-deny` hits are still
+reported (`[DENY-LISTED BINARY, not enforced]` for exec), nothing is refused.
+
+**Failed opens are still seen.** An open that fails before the kernel reaches the file (no such file,
+permission denied on a directory) never calls `security_file_open`, yet an agent searching for credential
+files that are not there is exactly what you want to see. The entry probe parks its event, the hard hook
+claims it when the open really happens, and the exit probe reports whatever is left as
+`tried to open ... failed: No such file or directory`. Each open is reported once.
+
+The hard object is **optional at run time**. It needs BTF (`/sys/kernel/btf/vmlinux`) and `fmod_ret` on
+`security_*` functions (kernel 5.7+); if it cannot load, the helper warns and CASSANDRA keeps the portable
+tracepoint probes exactly as before. `ready` reports how many hard probes attached (`"hard":3`); with `0`,
+`--ebpf-enforce` has nothing to enforce with and the helper says so. `--no-hard` skips it. It is built from a
+small hand-written `ebpf/vmlinux_min.h` (CO-RE relocations by name), so building needs no `bpftool`.
+
+What it does **not** do: it is not a sandbox. It does not stop a process that is root in the same namespace
+from detaching the programs; reading a file the agent already holds open, or a process outside the tracked
+tree, is not covered; the deny list matches the resolved path, so a **hard link** or a **copy** of a denied
+file under another name is a different path (the copy's contents were read through the denied path first,
+and that read is refused); the stop is delivered on return to user mode, so within a single syscall that
+makes several opens, the later ones are refused but not yet stopped. Tested on Linux 6.18 (WSL2) only;
+BPF LSM is compiled into that kernel but this layer does not depend on it.
+
 ### Sensitive-path and noise rules
 
 - Read-only opens of shared libraries, `/usr`, `/proc/self`, `/sys`, `/dev/null`, locale and TLS
@@ -213,10 +266,10 @@ Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
 ### Helper protocol
 
 stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `payload on|off`,
-`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `quit`.
+`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `quit`.
 stdout, JSON lines: `{"type":"ready","probes":34}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
 every second, `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
-`pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
+`pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus, for the hard layer, `hard:true`, `denied:true` (refused and stopped) and `failed:<errno>` (an open that never reached the file), plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
 Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
 
 ## Event reference
@@ -229,6 +282,7 @@ Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in an
 | `rename`, `mount` | `path`, `path2` | old/new, or device/mountpoint. |
 | `connect`, `bind`, `sendto` | `family`, `addr`, `port`, `path` (unix), `bytes` (sendto; absent for sendmsg/sendmmsg) | `connect` is the *attempt*; the result is not recorded. |
 | `dns`, `sni` | `name` | From the payload of a write/send; see above. |
+| `exec_hard` | `path` | Hard layer: the resolved binary of an exec on the exec deny list. |
 | `io_uring` | `a0` (0 setup, 1 first enter, 2 register), `a1` | The submitted operations are not decoded. |
 | `tls_read`, `tls_write` | `a0` (bytes) | Rate limited to one per 250 ms per process; never shown as lines, used for taint. |
 | `setuid`, `ptrace`, `process_vm_writev`, `module`, `bpf`, `unshare`, `setns` | `a0`, `a1` | raw syscall arguments. |
@@ -251,6 +305,7 @@ an interpreter still shows up as the exec and file events it causes.
   `clone3` flags, and anything not in the table. What is *done through* an io_uring is not decoded.
 - **A blind spot in time.** Events are emitted at syscall entry. A path read from a user page that
   is not yet resident can come back empty; such events are dropped.
+- **TOCTOU and path tricks (without the hard layer).** The tracepoint probes read user memory at entry; see [the hard layer](#the-hard-layer), which does not.
 - **Spoofing from inside.** An attacker with root in the same namespace can detach or starve the
   probes (the ring buffer drop counter and the `lost` state expose this), or exploit the kernel.
   An agent running as the same user cannot touch the helper (it is root), but can make noise;

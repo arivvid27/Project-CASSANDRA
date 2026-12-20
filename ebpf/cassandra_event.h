@@ -42,6 +42,20 @@ enum cass_event_type {
 	EV_SNI, /* s1: the Server Name Indication of a TLS ClientHello */
 	EV_TLS_READ, /* a0: bytes received over TLS (uprobe on SSL_read), rate limited */
 	EV_TLS_WRITE, /* a0: bytes sent over TLS (uprobe on SSL_write), rate limited */
+	EV_EXEC_HARD, /* s1: resolved binary of an exec that hit the exec deny list (hard layer) */
+};
+
+/* cass_hdr.pad: where an event came from and what the kernel did about it. */
+#define HF_HARD 0x1 /* from cassandra-hard.bpf.o: arguments as the kernel resolved them */
+#define HF_DENIED 0x2 /* the call was refused (-EACCES) and the process stopped, in the kernel */
+#define HF_FAILED 0x4 /* an open that failed before the kernel reached the file (errno in cass_hdr.port) */
+
+/* Indices into the shared `ctl` map. */
+enum cass_ctl {
+	CTL_PAYLOAD, /* inspect write()/send payloads for DNS and SNI */
+	CTL_ENFORCE, /* hard layer: refuse and SIGSTOP on a deny-list hit (off: observe only) */
+	CTL_HARD, /* the hard layer is attached: the tracepoint open/connect probes stand down */
+	CTL_MAX,
 };
 
 enum cass_stat {

@@ -37,7 +37,7 @@ die() { printf 'build_release: %s\n' "$*" >&2; exit 1; }
 for tool in python3 gcc make; do command -v "$tool" >/dev/null || die "missing $tool"; done
 
 if ! grep -Eq 'PUBLIC_KEY_HEX\s*=\s*"[0-9a-fA-F]{64}"' core/license_pubkey.py; then
-    msg="core/license_pubkey.py has no license key: the build will refuse to run any command until one is installed (tools/license_gen.py keygen --install)"
+    msg="core/license_pubkey.py has no license key: no license can be verified (open mode still runs; with CASSANDRA_REQUIRE_LICENSE=1 nothing would). Install one with tools/license_gen.py keygen --install"
     if [ "${REQUIRE_LICENSE_KEY:-0}" = 1 ]; then die "$msg"; else echo "WARNING: $msg" >&2; fi
 fi
 
@@ -48,7 +48,7 @@ if [ "${SKIP_EBPF:-0}" != 1 ]; then
     log "Building the eBPF probe and helper"
     make -C ebpf clean all
 fi
-[ -x ebpf/build/cassandra-ebpf ] && [ -f ebpf/build/cassandra.bpf.o ] || die "ebpf/build is missing cassandra-ebpf or cassandra.bpf.o"
+[ -x ebpf/build/cassandra-ebpf ] && [ -f ebpf/build/cassandra.bpf.o ] && [ -f ebpf/build/cassandra-hard.bpf.o ] || die "ebpf/build is missing cassandra-ebpf, cassandra.bpf.o or cassandra-hard.bpf.o"
 
 log "Preparing the build environment (build/venv)"
 python3 -m venv "$ROOT/build/venv"
@@ -99,6 +99,7 @@ cp -a "$BUILD/nuitka/main.dist/." "$STAGE/"
 [ -x "$STAGE/cassandra" ] || die "Nuitka did not produce $STAGE/cassandra"
 install -m 0750 ebpf/build/cassandra-ebpf "$STAGE/bin/cassandra-ebpf"
 install -m 0644 ebpf/build/cassandra.bpf.o "$STAGE/bin/cassandra.bpf.o"
+install -m 0644 ebpf/build/cassandra-hard.bpf.o "$STAGE/bin/cassandra-hard.bpf.o"
 cp -a deploy "$STAGE/share/deploy"
 cp -a docs "$STAGE/share/docs"
 cp LICENSE README.md "$STAGE/share/"
