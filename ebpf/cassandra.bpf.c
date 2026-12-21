@@ -128,7 +128,7 @@ static __always_inline void bump(u32 which)
  * Is the current process guarded? On success tgid and tid hold its pids in the loader's PID
  * namespace (what the operator knows); `tracked` is keyed by those, `gtracked` by global pids.
  */
-static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
+static __always_inline int resolve_any(u32 *tgid, u32 *tid, u32 *root)
 {
 	struct bpf_pidns_info ns = {};
 	u32 global = bpf_get_current_pid_tgid() >> 32;
@@ -148,12 +148,32 @@ static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
 		u64 cg = bpf_get_current_cgroup_id();
 		r = cg ? bpf_map_lookup_elem(&cgroups, &cg) : 0;
 	}
-	if (!r)
-		return 0;
+	if (!r) {
+		u32 which = CTL_NODE;
+		u32 *node = bpf_map_lookup_elem(&ctl, &which);
+		if (!node || !*node)
+			return 0;
+		*root = 0; /* a process that is not a guarded agent: node-wide mode, observe only */
+		return 1;
+	}
 	u32 owner = *r;
 	*root = owner;
 	bpf_map_update_elem(&tracked, tgid, &owner, BPF_ANY);
 	return 1;
+}
+
+/* A guarded agent only (never a node-wide process): everything that tracks, parks, parses or enforces. */
+static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
+{
+	return resolve_any(tgid, tid, root) && *root;
+}
+
+/* The event types a process that is not a guarded agent may report in node-wide mode. */
+static __always_inline int node_type_ok(u16 type)
+{
+	return type == EV_SETUID || type == EV_PTRACE || type == EV_MOUNT || type == EV_MODULE || type == EV_BPF ||
+	       type == EV_PROC_VM_WRITE || type == EV_MEMFD || type == EV_UNSHARE || type == EV_SETNS ||
+	       type == EV_CONNECT || type == EV_CHROOT || type == EV_SETGID || type == EV_CAPSET || type == EV_KEXEC;
 }
 
 static __always_inline void fill_hdr(struct cass_hdr *h, u16 type, u32 pid, u32 tid, u32 root)
@@ -168,19 +188,33 @@ static __always_inline void fill_hdr(struct cass_hdr *h, u16 type, u32 pid, u32 
 	bpf_get_current_comm(h->comm, sizeof(h->comm));
 }
 
-/* `bulk` events are subject to the agent's rate limit; everything else is always emitted. */
-static __always_inline struct cass_event *begin(u16 type, u32 *pid_out, int bulk)
+static __always_inline int hard_active(void)
+{
+	u32 key = CTL_HARD, *v = bpf_map_lookup_elem(&ctl, &key);
+	return v && *v;
+}
+
+/* `cls` (CLS_*) says how a lost event is weighed: critical events are always emitted, others can be shed. */
+static __always_inline struct cass_event *begin(u16 type, u32 *pid_out, int cls)
 {
 	u32 pid, tid, root;
-	if (!resolve(&pid, &tid, &root))
+	if (!resolve_any(&pid, &tid, &root))
 		return 0;
-	if (bulk && !rate_allow(root)) {
-		loss_note(root, 0);
-		return 0;
+	if (!root) { /* node-wide mode: not an agent. A few event types only, observe only, first to be shed */
+		if (!node_type_ok(type) || !node_admit())
+			return 0;
+	} else {
+		if (type == EV_CONNECT && hard_active())
+			return 0; /* security_socket_connect reports it from the kernel's own copy of the address */
+		if (!admit(root, cls)) {
+			loss_note(root, 0);
+			return 0;
+		}
 	}
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		RING_FULL(root);
+		if (root)
+			RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -243,7 +277,9 @@ int on_fork(void *ctx)
 	if (!resolve(&parent, &tid, &root))
 		return 0;
 	u32 child_global = child;
-	bpf_map_update_elem(&gtracked, &child_global, &root, BPF_ANY);
+	bpf_map_update_elem(&gtracked, &child_global, &root, BPF_ANY); /* tracking never depends on the event below */
+	if (!admit(root, CLS_NORMAL))
+		return 0; /* the fork event is informational: shed it under pressure */
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
 		RING_FULL(root);
@@ -262,7 +298,7 @@ int on_exit_group(struct sys_enter_ctx *ctx)
 {
 	u32 global = bpf_get_current_pid_tgid() >> 32;
 	u32 pid = 0;
-	struct cass_event *e = begin(EV_EXIT, &pid, 0);
+	struct cass_event *e = begin(EV_EXIT, &pid, CLS_CRITICAL);
 	if (e) {
 		e->h.a0 = ctx->args[0];
 		finish(e);
@@ -275,11 +311,14 @@ int on_exit_group(struct sys_enter_ctx *ctx)
 static __always_inline int do_exec(const char *filename, const char *const *argv)
 {
 	u32 pid, tid, root;
-	if (!resolve(&pid, &tid, &root))
+	if (!resolve_any(&pid, &tid, &root))
 		return 0;
+	if (!root && !node_admit())
+		return 0; /* node-wide mode: every exec on the host is reported, until the buffer is under pressure */
 	struct cass_exec_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		RING_FULL(root);
+		if (root)
+			RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -342,12 +381,6 @@ struct {
 	__type(value, struct cass_event);
 } open_scratch SEC(".maps");
 
-static __always_inline int hard_active(void)
-{
-	u32 key = CTL_HARD, *v = bpf_map_lookup_elem(&ctl, &key);
-	return v && *v;
-}
-
 static __always_inline int benign_path(const char *p);
 
 static __always_inline int park_open(const char *filename, long flags, long mode)
@@ -375,8 +408,8 @@ static __always_inline int do_open(const char *filename, long flags, long mode)
 {
 	if (hard_active())
 		return park_open(filename, flags, mode);
-	int bulk = (flags & O_ACCMODE) == 0 && !(flags & (O_CREAT | O_TRUNC));
-	struct cass_event *e = begin(EV_OPEN, 0, bulk);
+	int cls = (flags & O_ACCMODE) == 0 && !(flags & (O_CREAT | O_TRUNC)) ? CLS_BULK : CLS_NORMAL;
+	struct cass_event *e = begin(EV_OPEN, 0, cls);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), filename);
@@ -428,7 +461,7 @@ static __always_inline int open_exit(long ret)
 	/* Only now is the event actually emitted (the hard hook claims the successful ones), so this is where a
 	 * read-only open is charged to the agent's rate: parking it must not cost a token. */
 	long fl = e->h.a0;
-	if ((fl & O_ACCMODE) == 0 && !(fl & (O_CREAT | O_TRUNC)) && !rate_allow(e->h.root)) {
+	if (!admit(e->h.root, (fl & O_ACCMODE) == 0 && !(fl & (O_CREAT | O_TRUNC)) ? CLS_BULK : CLS_NORMAL)) {
 		loss_note(e->h.root, 0);
 		bpf_map_delete_elem(&pending_open, &id);
 		return 0;
@@ -472,7 +505,7 @@ int on_openat2_exit(struct sys_exit_ctx *ctx) { return open_exit(ctx->ret); }
 
 static __always_inline int one_path(u16 type, const char *path, long a0)
 {
-	struct cass_event *e = begin(type, 0, 0);
+	struct cass_event *e = begin(type, 0, CLS_NORMAL);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), path);
@@ -495,7 +528,7 @@ int on_fchmodat(struct sys_enter_ctx *ctx) { return one_path(EV_CHMOD, (const ch
 
 static __always_inline int two_paths(u16 type, const char *a, const char *b)
 {
-	struct cass_event *e = begin(type, 0, 0);
+	struct cass_event *e = begin(type, 0, CLS_NORMAL);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), a);
@@ -517,9 +550,7 @@ int on_renameat2(struct sys_enter_ctx *ctx) { return two_paths(EV_RENAME, (const
 
 static __always_inline int sock_event(u16 type, const void *uaddr, u32 len, long a0)
 {
-	if (type == EV_CONNECT && hard_active())
-		return 0; /* security_socket_connect reports it from the kernel's own copy of the address */
-	struct cass_event *e = begin(type, 0, 0);
+	struct cass_event *e = begin(type, 0, type == EV_CONNECT ? CLS_CRITICAL : CLS_NORMAL);
 	if (!e)
 		return 0;
 	read_sockaddr(e, uaddr, len);
@@ -599,7 +630,7 @@ static __always_inline const void *at_ptr(const struct scratch *sc, u32 i)
 
 static __always_inline void emit_name(u16 type, u32 pid, u32 tid, u32 root, const void *name, int from_scratch_b, u32 len)
 {
-	if (!rate_allow(root)) {
+	if (!admit(root, CLS_BULK)) {
 		loss_note(root, 0);
 		return;
 	}
@@ -734,7 +765,7 @@ static __always_inline int tls_event(u16 type, long bytes)
 	if (last && now - *last < 250000000ULL)
 		return 0;
 	bpf_map_update_elem(&tls_last, &key, &now, BPF_ANY);
-	if (!rate_allow(root)) {
+	if (!admit(root, CLS_BULK)) {
 		loss_note(root, 0);
 		return 0;
 	}
@@ -785,7 +816,7 @@ int tls_write(struct pt_regs *ctx) { return tls_event(EV_TLS_WRITE, PT_REGS_PARM
 
 static __always_inline int num_event(u16 type, long a0, long a1)
 {
-	struct cass_event *e = begin(type, 0, 0);
+	struct cass_event *e = begin(type, 0, CLS_CRITICAL);
 	if (!e)
 		return 0;
 	e->h.a0 = a0;
@@ -845,3 +876,99 @@ int on_uring_enter(struct sys_enter_ctx *ctx)
 	bpf_map_update_elem(&io_seen, &pid, &now, BPF_ANY);
 	return num_event(EV_IO_URING, 1, ctx->args[1]);
 }
+
+/* ---- wider coverage: signals, links, device nodes, roots, sockets, credentials ----------------------- */
+
+SEC("tracepoint/syscalls/sys_enter_kill")
+int on_kill(struct sys_enter_ctx *ctx) { return num_event(EV_KILL, ctx->args[1], ctx->args[0]); }
+
+SEC("tracepoint/syscalls/sys_enter_tkill")
+int on_tkill(struct sys_enter_ctx *ctx) { return num_event(EV_KILL, ctx->args[1], ctx->args[0]); }
+
+SEC("tracepoint/syscalls/sys_enter_tgkill")
+int on_tgkill(struct sys_enter_ctx *ctx) { return num_event(EV_KILL, ctx->args[2], ctx->args[0]); }
+
+SEC("tracepoint/syscalls/sys_enter_symlink")
+int on_symlink(struct sys_enter_ctx *ctx) { return two_paths(EV_SYMLINK, (const char *)ctx->args[0], (const char *)ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_symlinkat")
+int on_symlinkat(struct sys_enter_ctx *ctx) { return two_paths(EV_SYMLINK, (const char *)ctx->args[0], (const char *)ctx->args[2]); }
+
+SEC("tracepoint/syscalls/sys_enter_link")
+int on_link(struct sys_enter_ctx *ctx) { return two_paths(EV_LINK, (const char *)ctx->args[0], (const char *)ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_linkat")
+int on_linkat(struct sys_enter_ctx *ctx) { return two_paths(EV_LINK, (const char *)ctx->args[1], (const char *)ctx->args[3]); }
+
+SEC("tracepoint/syscalls/sys_enter_truncate")
+int on_truncate(struct sys_enter_ctx *ctx) { return one_path(EV_TRUNCATE, (const char *)ctx->args[0], ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_mknod")
+int on_mknod(struct sys_enter_ctx *ctx) { return one_path(EV_MKNOD, (const char *)ctx->args[0], ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_mknodat")
+int on_mknodat(struct sys_enter_ctx *ctx) { return one_path(EV_MKNOD, (const char *)ctx->args[1], ctx->args[2]); }
+
+SEC("tracepoint/syscalls/sys_enter_chown")
+int on_chown(struct sys_enter_ctx *ctx) { return one_path(EV_CHOWN, (const char *)ctx->args[0], ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_fchownat")
+int on_fchownat(struct sys_enter_ctx *ctx) { return one_path(EV_CHOWN, (const char *)ctx->args[1], ctx->args[2]); }
+
+SEC("tracepoint/syscalls/sys_enter_chroot")
+int on_chroot(struct sys_enter_ctx *ctx) { return one_path(EV_CHROOT, (const char *)ctx->args[0], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_pivot_root")
+int on_pivot_root(struct sys_enter_ctx *ctx)
+{
+	struct cass_event *e = begin(EV_CHROOT, 0, CLS_CRITICAL);
+	if (!e)
+		return 0;
+	bpf_probe_read_user_str(e->s1, sizeof(e->s1), (const char *)ctx->args[0]);
+	bpf_probe_read_user_str(e->s2, sizeof(e->s2), (const char *)ctx->args[1]);
+	e->h.a0 = 1;
+	finish(e);
+	return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_socket")
+int on_socket(struct sys_enter_ctx *ctx)
+{
+	long domain = ctx->args[0], type = ctx->args[1] & 0xf; /* low bits: SOCK_*; the rest are flags */
+	if (domain != 17 /* AF_PACKET */ && domain != 16 /* AF_NETLINK */ && type != 3 /* SOCK_RAW */)
+		return 0; /* ordinary TCP/UDP/unix sockets are seen at connect/bind; raw ones read or forge the network */
+	return num_event(EV_SOCKET, domain, type);
+}
+
+SEC("tracepoint/syscalls/sys_enter_listen")
+int on_listen(struct sys_enter_ctx *ctx) { return num_event(EV_LISTEN, ctx->args[0], ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_accept")
+int on_accept(struct sys_enter_ctx *ctx) { return num_event(EV_ACCEPT, ctx->args[0], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_accept4")
+int on_accept4(struct sys_enter_ctx *ctx) { return num_event(EV_ACCEPT, ctx->args[0], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_keyctl")
+int on_keyctl(struct sys_enter_ctx *ctx) { return num_event(EV_KEYCTL, ctx->args[0], ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_setreuid")
+int on_setreuid(struct sys_enter_ctx *ctx) { return num_event(EV_SETUID, ctx->args[1], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_setgid")
+int on_setgid(struct sys_enter_ctx *ctx) { return num_event(EV_SETGID, ctx->args[0], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_setresgid")
+int on_setresgid(struct sys_enter_ctx *ctx) { return num_event(EV_SETGID, ctx->args[1], 0); }
+
+SEC("tracepoint/syscalls/sys_enter_capset")
+int on_capset(struct sys_enter_ctx *ctx) { return num_event(EV_CAPSET, 0, 0); }
+
+SEC("tracepoint/syscalls/sys_enter_perf_event_open")
+int on_perf_event_open(struct sys_enter_ctx *ctx) { return num_event(EV_PERF_EVENT, 0, ctx->args[1]); }
+
+SEC("tracepoint/syscalls/sys_enter_kexec_load")
+int on_kexec_load(struct sys_enter_ctx *ctx) { return num_event(EV_KEXEC, 0, 0); }
+
+SEC("tracepoint/syscalls/sys_enter_kexec_file_load")
+int on_kexec_file_load(struct sys_enter_ctx *ctx) { return num_event(EV_KEXEC, 1, 0); }

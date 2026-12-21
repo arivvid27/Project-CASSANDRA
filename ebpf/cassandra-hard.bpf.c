@@ -135,6 +135,24 @@ struct {
 	__type(value, u64);
 } stopped SEC(".maps");
 
+/* Last time each agent opened each file (by inode) in each access class: a loop re-opening one file is one
+ * event per second, not thousands. The count of the rest is in STAT_COALESCED. Shared with the other object so
+ * that the loader can size and share it like the other maps. */
+struct open_key {
+	u32 root;
+	u32 dev;
+	u64 ino;
+	u32 name; /* hash of the file's name: an inode number is reused once a file is deleted */
+	u32 cls; /* 0 read-only, 1 write */
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct open_key);
+	__type(value, u64);
+} open_seen SEC(".maps");
+#define COALESCE_NS 1000000000ULL
+
 const volatile struct cass_cfg cfg = {};
 
 static __always_inline void bump(u32 which)
@@ -179,9 +197,9 @@ static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
 	return 1;
 }
 
-static __always_inline struct cass_event *begin(u16 type, u32 pid, u32 tid, u32 root, u16 flags, int bulk)
+static __always_inline struct cass_event *begin(u16 type, u32 pid, u32 tid, u32 root, u16 flags, int cls)
 {
-	if (bulk && !rate_allow(root)) {
+	if (!admit(root, cls)) {
 		loss_note(root, 0);
 		return 0;
 	}
@@ -299,9 +317,27 @@ int BPF_PROG(hard_file_open, struct file *file, int ret)
 		bump(STAT_FILTERED);
 		return 0;
 	}
+	if (!is_exec && !hit) { /* never coalesce anything on the deny list, or an exec */
+		struct inode *inode = BPF_CORE_READ(file, f_inode);
+		struct open_key ok = {};
+		ok.root = root;
+		ok.cls = write ? 1 : 0;
+		ok.ino = BPF_CORE_READ(inode, i_ino);
+		ok.name = BPF_CORE_READ(file, f_path.dentry, d_name.hash);
+		struct super_block *sb = BPF_CORE_READ(inode, i_sb);
+		ok.dev = BPF_CORE_READ(sb, s_dev);
+		u64 now = bpf_ktime_get_ns();
+		u64 *last = bpf_map_lookup_elem(&open_seen, &ok);
+		if (last && ok.ino && now - *last < COALESCE_NS) {
+			bump(STAT_COALESCED);
+			return 0;
+		}
+		bpf_map_update_elem(&open_seen, &ok, &now, BPF_ANY);
+	}
 	int denied = hit && ctl_get(CTL_ENFORCE);
 	int err = enforce(pid, hit);
-	struct cass_event *e = begin(is_exec ? EV_EXEC_HARD : EV_OPEN, pid, tid, root, denied ? HF_DENIED : 0, !is_exec && !write && !hit);
+	struct cass_event *e = begin(is_exec ? EV_EXEC_HARD : EV_OPEN, pid, tid, root, denied ? HF_DENIED : 0,
+			       is_exec || hit ? CLS_CRITICAL : write ? CLS_NORMAL : CLS_BULK);
 	if (e) {
 		e->h.a0 = flags;
 		e->h.a1 = BPF_CORE_READ(file, f_mode);
@@ -324,7 +360,7 @@ int BPF_PROG(hard_socket_connect, struct socket *sock, struct sockaddr *address,
 	u16 family = BPF_CORE_READ(address, sa_family);
 	if (family != AF_INET && family != AF_INET6 && family != AF_UNIX)
 		return 0;
-	struct cass_event *e = begin(EV_CONNECT, pid, tid, root, 0, 0);
+	struct cass_event *e = begin(EV_CONNECT, pid, tid, root, 0, CLS_CRITICAL);
 	if (!e)
 		return 0;
 	e->h.family = family;
@@ -361,7 +397,7 @@ int BPF_KPROBE(hard_commit_creds, struct cred *new)
 	int admin = (new_caps >> 21) & 1;
 	if (!to_root && !(admin && old_euid != 0))
 		return 0;
-	struct cass_event *e = begin(EV_SETUID, pid, tid, root, 0, 0);
+	struct cass_event *e = begin(EV_SETUID, pid, tid, root, 0, CLS_CRITICAL);
 	if (!e)
 		return 0;
 	e->h.a0 = new_euid;

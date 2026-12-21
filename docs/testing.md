@@ -146,6 +146,16 @@ The whole matrix passes as root on Linux 6.18 (WSL2), with the hard layer attach
 `open`/`connect` probes; failed opens are still reported). On other kernels, if one fails, the failure message
 prints the collected lines and the workload's stderr.
 
+### Node-wide mode and the wider hooks: `tests/test_ebpf_node.py`
+
+Unprivileged: every newer event type renders with the right flag (a hard link to a sensitive file, a device node, a raw
+socket, a signal to another process...), control characters in a path cannot forge a second line, node events reach the node
+listeners and not an agent's window, and the `node N` command and `--ebpf-node` flag are validated. With root, on the real
+kernel: a bystander process is invisible without node mode and its execs are seen with it; for a bystander only the
+security-relevant types are reported (no opens); a node rate of 20 a second caps 300 execs; an agent's own events are unchanged by
+node mode; a bystander touching a deny-listed file with enforcement on is neither refused nor stopped; and a script that
+uses symlink, link, truncate, mknod, chown, kill, a raw socket and listen produces each of those events with the right fields.
+
 ### Loss and fairness: `tests/test_ebpf_loss.py`
 
 Unprivileged: the collector turns the helper's cumulative `loss` lines into per-agent *new* losses for its listeners (a
@@ -246,6 +256,7 @@ Node.js or statically linked OpenSSL client for TLS taint, and everything listed
 | `test_export.py` | fan-out to several sinks in order, log rotation and `SIGHUP`, a dead webhook not delaying the others, drop-oldest accounting, webhook auth + HMAC + retry, syslog over UDP and unix, `/metrics` and `/healthz` |
 | `test_privs.py` | `CAP_BPF`/`CAP_PERFMON` removed from the supervisor (and from threads started later) while `CAP_KILL`/`CAP_SYS_PTRACE` stay, checked in a user namespace so no root is needed |
 | `test_daemon.py` | a real process is discovered, a fake kernel helper trips it, it is `SIGSTOP`ped, the incident is sealed and exported, `SIGTERM` exits `0`; an exiting agent is reported and retired; the license's agent cap yields `agent_unguarded`; env-var configuration; flag validation |
+| `test_ebpf_node.py` | partly | node-wide mode and the new hooks: rendering, node stream and CLI everywhere; with root, bystander invisible without the flag and seen with it, rate ceiling, never refused or stopped, every new hook fires |
 | `test_ebpf_loss.py` | partly | per-agent loss accounting and rate limiting: parsing and CLI everywhere; with root, flood limited and charged to the agent, nothing important limited, agents independent |
 | `test_ebpf_hard.py` | partly | the hard layer: rendering and helper commands everywhere; with root, on the real kernel: symlink resolved to the real path, failed opens still reported once, io_uring opens seen and refused, a denied open/exec refused with `EACCES` and the process `SIGSTOP`ped, dry-run lets it through |
 | `test_deploy.py` | systemd unit, compose, Dockerfile, DaemonSet and release workflow keep the four capabilities, no privileged container, read-only mounts, hardening flags, the same command line everywhere; `systemd-analyze verify`; scripts parse |

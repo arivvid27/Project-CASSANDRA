@@ -128,6 +128,10 @@ static const char *ev_name(unsigned t)
 		[EV_MEMFD] = "memfd_create", [EV_UNSHARE] = "unshare", [EV_SETNS] = "setns",
 		[EV_IO_URING] = "io_uring", [EV_DNS] = "dns", [EV_SNI] = "sni",
 		[EV_TLS_READ] = "tls_read", [EV_TLS_WRITE] = "tls_write", [EV_EXEC_HARD] = "exec_hard",
+		[EV_KILL] = "kill", [EV_SYMLINK] = "symlink", [EV_LINK] = "link", [EV_TRUNCATE] = "truncate",
+		[EV_MKNOD] = "mknod", [EV_CHROOT] = "chroot", [EV_CHOWN] = "chown", [EV_SOCKET] = "socket",
+		[EV_LISTEN] = "listen", [EV_ACCEPT] = "accept", [EV_KEYCTL] = "keyctl", [EV_SETGID] = "setgid",
+		[EV_CAPSET] = "capset", [EV_PERF_EVENT] = "perf_event_open", [EV_KEXEC] = "kexec",
 	};
 	return t < sizeof(names) / sizeof(names[0]) && names[t] ? names[t] : "unknown";
 }
@@ -204,9 +208,19 @@ static int on_event(void *ctx, void *data, size_t size)
 		case EV_UNLINK:
 		case EV_CHMOD:
 		case EV_MEMFD:
+		case EV_TRUNCATE:
+		case EV_MKNOD:
+		case EV_CHOWN:
 			printf(",\"path\":");
 			json_str(stdout, e->s1, sizeof(e->s1));
 			printf(",\"arg\":%lld", (long long)h->a0);
+			break;
+		case EV_CHROOT: /* a0: 0 chroot, 1 pivot_root */
+			printf(",\"path\":");
+			json_str(stdout, e->s1, sizeof(e->s1));
+			printf(",\"path2\":");
+			json_str(stdout, e->s2, sizeof(e->s2));
+			printf(",\"a0\":%lld", (long long)h->a0);
 			break;
 		case EV_DNS:
 		case EV_SNI:
@@ -215,6 +229,8 @@ static int on_event(void *ctx, void *data, size_t size)
 			break;
 		case EV_RENAME:
 		case EV_MOUNT:
+		case EV_SYMLINK:
+		case EV_LINK:
 			printf(",\"path\":");
 			json_str(stdout, e->s1, sizeof(e->s1));
 			printf(",\"path2\":");
@@ -244,8 +260,8 @@ static void emit_stats(void)
 			total[k] += vals[c];
 	}
 	free(vals);
-	printf("{\"type\":\"stats\",\"emitted\":%llu,\"dropped\":%llu,\"filtered\":%llu}\n",
-	       total[STAT_EMITTED], total[STAT_DROPPED], total[STAT_FILTERED]);
+	printf("{\"type\":\"stats\",\"emitted\":%llu,\"dropped\":%llu,\"filtered\":%llu,\"coalesced\":%llu}\n",
+	       total[STAT_EMITTED], total[STAT_DROPPED], total[STAT_FILTERED], total[STAT_COALESCED]);
 	fflush(stdout);
 }
 
@@ -460,6 +476,15 @@ static void handle_command(char *line)
 			say("error", "usage: rate <bulk events per second per agent, 0 = unlimited>");
 		else
 			set_rate((unsigned)v);
+	} else if (!strncmp(line, "node ", 5)) {
+		char *end;
+		unsigned long v = strtoul(line + 5, &end, 10);
+		if (end == line + 5 || *end || v > 10000000UL) {
+			say("error", "usage: node <events per second for processes that are not guarded agents, 0 = off>");
+		} else {
+			__u32 key = CTL_NODE, val = (__u32)v;
+			bpf_map__update_elem(ctl_map, &key, sizeof(key), &val, sizeof(val), BPF_ANY);
+		}
 	} else if (!strncmp(line, "uprobe ", 7)) {
 		struct stat st;
 		if (stat(line + 7, &st) || !S_ISREG(st.st_mode))
@@ -530,13 +555,15 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 	size_t n = strlen(buf);
 	while (n && buf[n - 1] == '\n')
 		buf[--n] = 0;
+	if (level == LIBBPF_WARN && strstr(buf, "kexec_"))
+		return 0; /* kernels built without kexec have no such tracepoint: not worth a warning */
 	say(level == LIBBPF_WARN ? "warn" : "info", "libbpf: %s", buf);
 	return 0;
 }
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check] [--no-hard] [--rate N]\n");
+	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check] [--no-hard] [--rate N] [--node N]\n");
 }
 
 int main(int argc, char **argv)
@@ -558,7 +585,7 @@ int main(int argc, char **argv)
 	}
 	const char *obj_path = default_obj;
 	int no_hard = 0;
-	unsigned rate = DEFAULT_RATE;
+	unsigned rate = DEFAULT_RATE, node_rate = 0;
 	unsigned pids[64];
 	const char *cgs[64];
 	unsigned cg_roots[64];
@@ -582,6 +609,8 @@ int main(int argc, char **argv)
 		}
 		else if (!strcmp(argv[i], "--check"))
 			check_only = 1;
+		else if (!strcmp(argv[i], "--node") && i + 1 < argc)
+			node_rate = (unsigned)strtoul(argv[++i], NULL, 10);
 		else if (!strcmp(argv[i], "--rate") && i + 1 < argc)
 			rate = (unsigned)strtoul(argv[++i], NULL, 10);
 		else if (!strcmp(argv[i], "--no-hard"))
@@ -645,6 +674,10 @@ int main(int argc, char **argv)
 	int attached = 0;
 	struct bpf_program *prog;
 	set_rate(rate);
+	if (node_rate) {
+		__u32 key = CTL_NODE;
+		bpf_map__update_elem(ctl_map, &key, sizeof(key), &node_rate, sizeof(node_rate), BPF_ANY);
+	}
 	{
 		__u32 key = 0, on = 1;
 		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY); /* payload inspection on */
@@ -659,7 +692,9 @@ int main(int argc, char **argv)
 				    strerror(errno));
 				return 3;
 			}
-			say("warn", "probe %s not attached (%s)", bpf_program__name(prog), strerror(errno));
+			/* kexec only exists on kernels built with it: its absence is normal, not a warning */
+			if (strncmp(bpf_program__name(prog), "on_kexec", 8))
+				say("warn", "probe %s not attached (%s)", bpf_program__name(prog), strerror(errno));
 		} else {
 			attached++;
 		}

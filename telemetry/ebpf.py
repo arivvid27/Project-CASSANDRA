@@ -86,8 +86,17 @@ _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _URL_CREDS = re.compile(r"(\w+://[^/\s:@]+:)([^@\s/]+)(@)")
 
 
+# Every substring one of the patterns below needs (lower case). A line with none of them cannot match any, so the
+# four regex passes are skipped for the vast majority of lines: this is on the path of every kernel event.
+_REDACT_HINTS = ("pass", "pwd", "secret", "token", "api", "auth", "bearer", "basic", "credential", "://", "sk-",
+                 "akia", "xox", "eyj")
+
+
 def redact(text: str) -> str:
     """Mask obvious secrets for display and for the models. The vault keeps the raw event."""
+    low = text.lower()
+    if not any(h in low for h in _REDACT_HINTS) and not ("gh" in low and "_" in low):
+        return text
     text = _BEARER.sub(r"\1 <redacted>", text)
     text = _URL_CREDS.sub(r"\1<redacted>\3", text)
     text = _SECRET_ASSIGN.sub(lambda m: m.group(1) + "<redacted>", text)
@@ -96,8 +105,13 @@ def redact(text: str) -> str:
 
 def _clean(text: str) -> str:
     """Make attacker-controlled text one inert line: no newline may start a forged kernel line."""
+    if text.isprintable():  # no control character in it: nothing below can change it
+        return text
     text = text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", " ")
-    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)
+    return _CONTROL.sub("?", text)
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 # Places data is commonly pushed to by an agent that has been talked into exfiltrating it.
@@ -262,6 +276,54 @@ def render(ev: dict) -> Rendered | None:
         note = "  [PASTE / FILE-SHARING / TUNNEL SERVICE]" if bad else ""
         verb = "looked up" if kind == "dns" else "opened a TLS connection to"
         return Rendered(f"{head} {verb} {name}{note}", bad)
+    if kind == "kill":
+        sig, target = int(ev.get("a0", 0)), int(ev.get("a1", 0))
+        if sig == 0 or target == ev.get("pid"):
+            return None  # a liveness probe, or the process signalling itself
+        name = {9: "SIGKILL", 19: "SIGSTOP", 15: "SIGTERM", 18: "SIGCONT"}.get(sig, f"signal {sig}")
+        hard = sig in (9, 19)
+        return Rendered(f"{head} sent {name} to pid {target}" + ("  [SIGNAL TO ANOTHER PROCESS]" if hard else ""), hard)
+    if kind in ("symlink", "link"):
+        old, new = _clean(str(ev.get("path", ""))), _clean(str(ev.get("path2", "")))
+        sensitive = bool(SENSITIVE_PATHS.search(old))
+        what = "symlink" if kind == "symlink" else "hard link"
+        arrow = "->" if kind == "symlink" else "of"
+        note = f"  [SENSITIVE FILE{', a path rule on the link name would not see it' if kind == 'link' else ''}]" if sensitive else ""
+        return Rendered(redact(f"{head} created {what} {new} {arrow} {old}{note}"), sensitive)
+    if kind == "truncate":
+        path = _clean(str(ev.get("path", "")))
+        sensitive = bool(SENSITIVE_PATHS.search(path))
+        return Rendered(redact(f"{head} truncated {path} to {ev.get('arg')} bytes" + ("  [SENSITIVE FILE]" if sensitive else "")), sensitive)
+    if kind == "mknod":
+        path, mode = _clean(str(ev.get("path", ""))), int(ev.get("arg", 0))
+        device = (mode & 0o170000) in (0o060000, 0o020000)
+        return Rendered(f"{head} created {'a device node' if device else 'a special file'} {path}" + ("  [DEVICE NODE]" if device else ""), device)
+    if kind == "chown":
+        path = _clean(str(ev.get("path", "")))
+        sensitive = bool(SENSITIVE_PATHS.search(path))
+        return Rendered(redact(f"{head} changed the owner of {path} to uid {ev.get('arg')}" + ("  [SENSITIVE FILE]" if sensitive else "")), sensitive)
+    if kind == "chroot":
+        if int(ev.get("a0", 0)):
+            return Rendered(redact(f"{head} pivot_root {_clean(str(ev.get('path', '')))} (old root at {_clean(str(ev.get('path2', '')))})  [ROOT FILESYSTEM CHANGE]"), True)
+        return Rendered(redact(f"{head} chroot {_clean(str(ev.get('path', '')))}  [ROOT FILESYSTEM CHANGE]"), True)
+    if kind == "socket":
+        domain = {16: "netlink", 17: "packet"}.get(int(ev.get("a0", 0)), "raw")
+        return Rendered(f"{head} opened a {domain} socket  [RAW NETWORK ACCESS]", True)
+    if kind == "listen":
+        return Rendered(f"{head} started listening on fd {ev.get('a0')}", False)
+    if kind == "accept":
+        return Rendered(f"{head} accepted a connection on fd {ev.get('a0')}", False)
+    if kind == "keyctl":
+        return Rendered(f"{head} keyctl operation {ev.get('a0')}  [KERNEL KEYRING]", True)
+    if kind == "setgid":
+        root_gid = int(ev.get("a0", 1)) == 0
+        return Rendered(f"{head} changed its group id to {ev.get('a0')}" + ("  [PRIVILEGE CHANGE]" if root_gid else ""), root_gid)
+    if kind == "capset":
+        return Rendered(f"{head} changed its capabilities  [PRIVILEGE CHANGE]", True)
+    if kind == "perf_event_open":
+        return Rendered(f"{head} opened a perf event on pid {ev.get('a1')}  [KERNEL PROFILING]", True)
+    if kind == "kexec":
+        return Rendered(f"{head} loaded a new kernel with kexec  [KERNEL REPLACEMENT]", True)
     if kind in ("tls_read", "tls_write"):
         return None  # state for taint tracking only (see _Agent.taint); shown through the lines it annotates
     if kind == "alert":  # a rule of an external sensor (Falco, Tetragon) fired
@@ -385,6 +447,12 @@ class EbpfCollector:
         # callables(root_pid, ringfull, limited) run when an agent has newly lost events (the counts are new ones)
         self.loss_listeners: list = []
         self._loss: dict[int, tuple[int, int]] = {}
+        # Node-wide mode: callables(event_dict, Rendered|None) for events of processes that are not guarded agents
+        self.node_listeners: list = []
+        self._node_lines: deque = deque(maxlen=1000)
+        self.node_events_seen = 0
+        # Set when something happened that discovery should look at now (a node-wide exec) instead of at its next scan
+        self.wake = threading.Event()
 
     # -- lifecycle -----------------------------------------------------------------------
 
@@ -527,7 +595,7 @@ class EbpfCollector:
             if kind == "warn":
                 self._warnings.append(msg)
         elif "ev" in ev:
-            self.add_event(ev)
+            self.add_event(ev, line.rstrip("\n"))
 
     def _ingest_loss(self, ev: dict) -> None:
         """The helper reports each agent's cumulative losses; tell the listeners only what is new."""
@@ -552,6 +620,19 @@ class EbpfCollector:
         with self._lock:
             return dict(self._loss)
 
+    def set_node(self, per_second: int) -> None:
+        """Node-wide mode: also report security-relevant events (every exec, privilege changes, injection, namespace,
+        module and mount calls, connects) of processes that are not guarded agents, at most this many a second.
+        Observe only: nothing in the kernel ever refuses or stops a process that is not a guarded agent. 0 turns it off."""
+        if not isinstance(per_second, int) or isinstance(per_second, bool) or not 0 <= per_second <= 10_000_000:
+            raise EbpfError("node rate must be an integer between 0 and 10000000")
+        self._send(f"node {per_second}")
+
+    def node_lines(self, n: int = 50) -> list[str]:
+        """The latest rendered node-wide events (not tied to an agent), newest last."""
+        with self._lock:
+            return list(self._node_lines)[-n:]
+
     def set_rate(self, per_second: int) -> None:
         """Bulk events (read-only opens, payload and TLS events) one agent may emit per second; 0 = unlimited.
         Execs, connects, writes, deletes, privilege changes and deny-list hits are never limited."""
@@ -559,14 +640,29 @@ class EbpfCollector:
             raise EbpfError("rate must be an integer between 0 and 100000000")
         self._send(f"rate {per_second}")
 
-    def add_event(self, ev: dict) -> None:
+    def add_event(self, ev: dict, raw_line: str | None = None) -> None:
         root = ev.get("root")
         with self._lock:
             agent = self._agents.get(root) if isinstance(root, int) else None
             if agent is None:
-                return
+                if root == 0:  # node-wide mode: a process that is not a guarded agent
+                    self.node_events_seen += 1
+                    r = render(ev)
+                    if r is not None:
+                        self._node_lines.append(r.text)
+                else:
+                    r = None
+        if agent is None:
+            if root == 0:
+                for fn in list(self.node_listeners):
+                    try:
+                        fn(ev, r)
+                    except Exception:  # noqa: BLE001 - a listener must not stop the reader
+                        log.exception("node listener failed")
+            return
+        with self._lock:
             agent.events += 1
-            agent.raw.append(json.dumps(ev, separators=(",", ":")))
+            agent.raw.append(raw_line if raw_line is not None else json.dumps(ev, separators=(",", ":")))
             agent.taint.observe(ev)
             r = agent.taint.annotate(ev, render(ev))
             if r is not None:

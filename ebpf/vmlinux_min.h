@@ -23,13 +23,32 @@ typedef long long s64;
 typedef struct { u32 val; } kuid_t;
 typedef struct { u64 val; } kernel_cap_t;
 
+struct qstr {
+	u32 hash;
+	u32 len;
+};
+
+struct dentry {
+	struct qstr d_name;
+};
+
 struct path {
 	void *mnt;
-	void *dentry;
+	struct dentry *dentry;
+};
+
+struct super_block {
+	u32 s_dev;
+};
+
+struct inode {
+	unsigned long i_ino;
+	struct super_block *i_sb;
 };
 
 struct file {
 	struct path f_path;
+	struct inode *f_inode;
 	unsigned int f_flags;
 	unsigned int f_mode;
 };

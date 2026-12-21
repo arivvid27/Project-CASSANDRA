@@ -43,6 +43,21 @@ enum cass_event_type {
 	EV_TLS_READ, /* a0: bytes received over TLS (uprobe on SSL_read), rate limited */
 	EV_TLS_WRITE, /* a0: bytes sent over TLS (uprobe on SSL_write), rate limited */
 	EV_EXEC_HARD, /* s1: resolved binary of an exec that hit the exec deny list (hard layer) */
+	EV_KILL, /* a0: signal, a1: target pid (kill, tkill, tgkill) */
+	EV_SYMLINK, /* s1: what the link points at, s2: the link */
+	EV_LINK, /* s1: existing file, s2: the new hard link */
+	EV_TRUNCATE, /* s1: path, a0: new length */
+	EV_MKNOD, /* s1: path, a0: mode (device nodes, fifos) */
+	EV_CHROOT, /* s1: new root; a0: 0 chroot, 1 pivot_root (s2: where the old root goes) */
+	EV_CHOWN, /* s1: path, a0: new owner uid */
+	EV_SOCKET, /* a0: domain, a1: type (raw and packet sockets read the network) */
+	EV_LISTEN, /* a0: fd, a1: backlog */
+	EV_ACCEPT, /* a0: listening fd */
+	EV_KEYCTL, /* a0: operation, a1: key */
+	EV_SETGID, /* a0: the new group id (setgid, setresgid, setregid) */
+	EV_CAPSET, /* capset(): the process changed its capabilities */
+	EV_PERF_EVENT, /* perf_event_open(): a0: type, a1: pid observed */
+	EV_KEXEC, /* kexec_load / kexec_file_load: replace the running kernel */
 };
 
 /* cass_hdr.pad: where an event came from and what the kernel did about it. */
@@ -56,6 +71,7 @@ enum cass_ctl {
 	CTL_ENFORCE, /* hard layer: refuse and SIGSTOP on a deny-list hit (off: observe only) */
 	CTL_HARD, /* the hard layer is attached: the tracepoint open/connect probes stand down */
 	CTL_RATE, /* bulk events per second each agent may emit (0: unlimited); see cassandra_loss.h */
+	CTL_NODE, /* node-wide mode: events/s allowed for processes that are not guarded agents (0: off); see docs */
 	CTL_MAX,
 };
 
@@ -63,6 +79,7 @@ enum cass_stat {
 	STAT_EMITTED,
 	STAT_DROPPED, /* ring buffer full */
 	STAT_FILTERED, /* benign read-only opens dropped in the kernel */
+	STAT_COALESCED, /* repeats of an open by the same agent of the same file within a second, counted not sent */
 	STAT_MAX,
 };
 

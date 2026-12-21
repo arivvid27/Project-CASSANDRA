@@ -62,7 +62,11 @@ def test_parser_flags():
     ns = main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf", "--ebpf-rate", "300", "--ebpf-on-loss", "warn"])
     assert ns.ebpf_rate == 300 and ns.ebpf_on_loss == "warn"
     ns = main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf"])
-    assert ns.ebpf_rate is None and ns.ebpf_on_loss == "trip"
+    assert ns.ebpf_rate is None and ns.ebpf_on_loss == "trip" and ns.ebpf_loss_threshold == 1
+    ns = main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf", "--ebpf-loss-threshold", "500"])
+    assert ns.ebpf_loss_threshold == 500
+    with pytest.raises(SystemExit):
+        main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf", "--ebpf-loss-threshold", "0"])
     with pytest.raises(SystemExit):
         main.parse_args(["--pid", "1", "--telemetry", "x", "--intent", "i", "--ebpf", "--ebpf-rate", "-5"])
 
@@ -70,20 +74,30 @@ def test_parser_flags():
 # -- the real kernel ---------------------------------------------------------------------------
 
 FLOOD = """
-for _ in range(4000):
+for i in range(4000):
     try:
-        open(FLOOD_PATH).close()
+        open(f"{FLOOD_DIR}/f{i}").close()
     except OSError:
         pass
 """
 
 
-def _flood_script(path):
-    return f"FLOOD_PATH = {str(path)!r}\n" + FLOOD
+def _flood_files(tmp_path, n=4000):
+    """n distinct files: re-opening one file is coalesced in the kernel, so a flood must use many."""
+    d = tmp_path / "flood"
+    d.mkdir()
+    for i in range(n):
+        (d / f"f{i}").write_text("x")
+    return d
+
+
+def _flood_script(d):
+    return f"FLOOD_DIR = {str(d)!r}\n" + FLOOD
 
 
 def _opens(parsed, path):
-    return [e for e in parsed if e.get("ev") == "open" and e.get("path") == str(path)]
+    """Opens of `path`: a file, or any file inside a directory."""
+    return [e for e in parsed if e.get("ev") == "open" and (e.get("path") == str(path) or str(e.get("path", "")).startswith(str(path) + "/"))]
 
 
 def _losses(parsed):
@@ -92,8 +106,7 @@ def _losses(parsed):
 
 @needs_root
 def test_a_flood_of_reads_is_limited_and_charged_to_the_agent(tmp_path):
-    target = tmp_path / "data.txt"
-    target.write_text("x")
+    target = _flood_files(tmp_path)
     parsed, _o, _r = _run_helper(_flood_script(target), "rate 200", "add {pid}")
     seen = len(_opens(parsed, target))
     # 4000 reads against a bucket of 200 (the interpreter's own start-up reads draw on it too): a few
@@ -106,8 +119,7 @@ def test_a_flood_of_reads_is_limited_and_charged_to_the_agent(tmp_path):
 
 @needs_root
 def test_without_a_limit_every_read_is_reported(tmp_path):
-    target = tmp_path / "data.txt"
-    target.write_text("x")
+    target = _flood_files(tmp_path)
     parsed, _o, _r = _run_helper(_flood_script(target), "rate 0", "add {pid}", wait=6.0)
     assert len(_opens(parsed, target)) == 4000
     assert not _losses(parsed)
@@ -116,8 +128,7 @@ def test_without_a_limit_every_read_is_reported(tmp_path):
 @needs_root
 def test_what_matters_is_never_limited(tmp_path):
     """Rate 1: reads are all but gone, but an exec, a write and a connect still arrive."""
-    target = tmp_path / "data.txt"
-    target.write_text("x")
+    target = _flood_files(tmp_path)
     out = tmp_path / "written.txt"
     script = _flood_script(target) + f"""
 import socket, subprocess
@@ -141,8 +152,7 @@ def test_a_noisy_agent_does_not_limit_another(tmp_path):
     """The bucket is per agent: while one agent is being limited, a quiet one loses nothing."""
     import subprocess, sys, threading, time  # noqa: E401
 
-    target = tmp_path / "data.txt"
-    target.write_text("x")
+    target = _flood_files(tmp_path)
     helper = subprocess.Popen([str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
     lines = []
     threading.Thread(target=lambda: [lines.append(l) for l in helper.stdout], daemon=True).start()
@@ -152,7 +162,7 @@ def test_a_noisy_agent_does_not_limit_another(tmp_path):
                 break
             time.sleep(0.1)
         noisy = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(1)\n" + _flood_script(target)])
-        quiet_script = "import time;time.sleep(1)\n" + f"for _ in range(20): open({str(target)!r}).close()\n"
+        quiet_script = "import time;time.sleep(1)\n" + f"for i in range(20): open({str(target)!r} + f'/f{{i}}').close()\n"
         quiet = subprocess.Popen([sys.executable, "-c", quiet_script])
         helper.stdin.write(f"rate 200\nadd {noisy.pid}\nadd {quiet.pid}\n")
         helper.stdin.flush()

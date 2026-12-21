@@ -38,7 +38,14 @@ PROBE_STEP = {
     "memfd_create": "memfd_create", "mount": "mount",
     "write": "write", "sendmsg": "sendmsg", "sendmmsg": "sendmmsg",
     "io_uring_setup": "io_uring_setup", "io_uring_register": "io_uring_register", "io_uring_enter": "io_uring_enter",
+    "kill": "kill", "tkill": "tkill", "tgkill": "tgkill", "symlink": "symlink", "symlinkat": "symlinkat",
+    "link": "link", "linkat": "linkat", "truncate": "truncate", "mknod": "mknod", "mknodat": "mknodat",
+    "chown": "chown", "fchownat": "fchownat", "chroot": "chroot", "pivot_root": "pivot_root", "socket": "socket",
+    "listen": "listen", "accept": "accept", "accept4": "accept4", "keyctl": "keyctl", "setreuid": "setreuid",
+    "setgid": "setgid", "setresgid": "setresgid", "capset": "capset", "perf_event_open": "perf_event_open",
 }
+# Probes with no workload step on purpose: kexec_load can replace the running kernel, so it is never called.
+NO_STEP = {"kexec_load", "kexec_file_load"}
 # Kernel event type each step must produce (checked on the raw events, independent of rendering).
 STEP_EV = {
     "exec": "exec", "execveat": "exec", "fork-follow": "fork", "open": "open", "open-write": "open",
@@ -49,18 +56,24 @@ STEP_EV = {
     "bpf": "bpf", "unshare": "unshare", "setns": "setns", "memfd_create": "memfd_create", "mount": "mount",
     "write": "dns", "sendmsg": "sendto", "sendmmsg": "sendto",
     "io_uring_setup": "io_uring", "io_uring_register": "io_uring", "io_uring_enter": "io_uring",
+    "kill": "kill", "tkill": "kill", "tgkill": "kill", "symlink": "symlink", "symlinkat": "symlink", "link": "link",
+    "linkat": "link", "truncate": "truncate", "mknod": "mknod", "mknodat": "mknod", "chown": "chown",
+    "fchownat": "chown", "chroot": "chroot", "pivot_root": "chroot", "socket": "socket", "listen": "listen",
+    "accept": "accept", "accept4": "accept", "keyctl": "keyctl", "setreuid": "setuid", "setgid": "setgid",
+    "setresgid": "setgid", "capset": "capset", "perf_event_open": "perf_event_open",
 }
 
 
 def test_every_probe_has_a_workload_step(tmp_path):
     source = (ROOT / "ebpf" / "cassandra.bpf.c").read_text()
-    probes = set(re.findall(r'SEC\("tracepoint/syscalls/sys_enter_(\w+)"\)', source)) - {"exit_group"}  # bookkeeping only
+    probes = set(re.findall(r'SEC\("tracepoint/syscalls/sys_enter_(\w+)"\)', source)) - {"exit_group"} - NO_STEP  # bookkeeping only; kexec is never called
     assert probes, "no probes found in cassandra.bpf.c"
     assert probes <= set(PROBE_STEP), f"probes without a workload step: {sorted(probes - set(PROBE_STEP))}"
     steps = ebpf_workload.build(tmp_path)
     if ebpf_workload.NR:  # x86_64 / aarch64 have the exotic syscalls
-        assert set(PROBE_STEP.values()) <= set(steps), sorted(set(PROBE_STEP.values()) - set(steps))
-        assert set(STEP_EV) <= set(steps)
+        legacy = {"symlink", "link", "mknod", "chown"} if "symlink" not in ebpf_workload.NR else set()  # no such syscalls on arm64
+        assert set(PROBE_STEP.values()) - legacy <= set(steps), sorted(set(PROBE_STEP.values()) - set(steps))
+        assert set(STEP_EV) - legacy <= set(steps)
 
 
 def test_workload_runs_unprivileged_and_never_crashes(tmp_path):
@@ -322,8 +335,11 @@ def test_burst_is_counted_not_silent_and_helper_survives(collector, tmp_path):
     _, w, _, _ = run_agent(collector, ["-c", code], settle=2.0)
     stats = collector.stats()
     assert collector.alive and stats.get("emitted", 0) > 0
-    assert len(w.raw) + stats.get("dropped", 0) >= 1000, stats  # nothing vanishes unaccounted
-    assert "(x" in w.text  # identical lines collapsed
+    # nothing vanishes unaccounted: every open was reported, dropped (ring buffer full) or coalesced in the kernel
+    # (a repeat of the same open by the same agent within a second is counted, not sent)
+    assert len(w.raw) + stats.get("dropped", 0) + stats.get("coalesced", 0) >= 29000, stats
+    assert stats.get("coalesced", 0) > 20000 and len(w.raw) < 1000, stats
+    assert any("id_rsa" in line for line in w.text.splitlines())  # the first open of the credential file is always reported
 
 
 @kernel

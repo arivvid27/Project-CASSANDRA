@@ -36,6 +36,8 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 | `--ebpf-enforce` | Hard layer: refuse deny-listed files/programs in the kernel and stop the process. |
 | `--ebpf-deny [open\|exec\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). |
 | `--ebpf-rate N` | Bulk events one agent may emit per second before the kernel counts and drops the rest (default 20000, 0 = unlimited). See [Many agents, loss and fairness](#many-agents-loss-and-fairness). |
+| `--ebpf-node [N]` | Node-wide mode: also report security-relevant events of processes that are not guarded agents (default 5000 a second). See [Node-wide mode](#node-wide-mode). |
+| `--ebpf-loss-threshold N` | With `trip`: freeze an agent once N of its events were lost within 10 seconds (default 1). Raise it where the guard can be overloaded by design, such as a training cluster. |
 | `--ebpf-on-loss trip\|warn` | What to do when an agent's events were lost to a full ring buffer: `trip` (default) freezes and audits it, `warn` only reports. |
 | `--agent-cgroup PID=PATH` | Also attribute every process in this cgroup v2 directory to agent `PID` (containers, daemonised children). |
 
@@ -112,7 +114,7 @@ multicast or an internal range (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7
 The documentation ranges (`203.0.113.0/24` etc.) deliberately count as external because demos use
 them.
 
-Verified on a live kernel (6.18, WSL2): all 34 tracepoint/uprobe probes plus the 3 hard-layer hooks attach with no warnings (`ready` reports 37 probes, 3 of them hard), and
+Verified on a live kernel (6.18, WSL2): all 62 tracepoint/uprobe probes plus the 3 hard-layer hooks attach (`ready` reports 65 probes, 3 of them hard; `kexec_*` probes are skipped silently on kernels built without kexec), and
 `tests/test_ebpf_matrix.py` triggers every one of them (`execveat`, `openat2`, `setresuid`,
 `process_vm_writev`, `init_module`/`finit_module`, `setns`, `renameat*`, `unlinkat`, `fchmodat`, the
 `sendmsg`/`sendmmsg`/`write`/`io_uring_*` probes included) and checks the raw event and the rendered line.
@@ -216,6 +218,61 @@ BPF LSM is compiled into that kernel but this layer does not depend on it.
 - The kernel counts events emitted, filtered and **dropped** (ring buffer full); the dashboard
   shows them: `KERNEL: READY 1203 ev  4 dropped`. Losses are also charged to the agent that caused them, see below.
 
+### Node-wide mode
+
+By default only guarded agents (and their descendants) are watched; every other process is ignored in the kernel at
+the cost of one map lookup. `--ebpf-node [N]` also reports, for processes that are **not** agents, the few event types that
+matter on a whole host: every `exec`, privilege changes (`setuid`, `setgid`, `capset`), `ptrace`, injection
+(`process_vm_writev`), `unshare`/`setns`, `mount`, module and `bpf` loads, `memfd_create`, `chroot`/`pivot_root`, `kexec` and
+`connect`. They carry `root: 0`, are kept apart from the agents (`EbpfCollector.node_lines()`, `node_listeners`), and flagged
+ones are exported as `node_event` records.
+
+- **Observe only.** The hard layer, the deny list and `--ebpf-enforce` apply to guarded agents only. Nothing in the kernel ever
+  refuses an operation or sends a signal to a process that is not an agent, whatever its path or command. (Tested.)
+- **Never at an agent's expense.** Node events are rate limited as a whole (N a second, a ceiling, not a target) and are the
+  first thing shed once the ring buffer is a quarter full, before any agent event is.
+- **Faster discovery.** With `--auto-discover`, a node-wide `exec` whose command line matches `--match-cmd` wakes discovery at
+  once instead of at the next `--scan-interval`. The new agent's first few syscalls, before discovery registers it, are still
+  not seen: the process-tree tracking only follows agents that are already known. If that gap matters, start agents under
+  `cassandra --hold` or give them a cgroup (`--watch-cgroup`).
+- **Not a replacement for Tetragon.** There are no policies, no Kubernetes identity and no per-process lineage kept for
+  non-agents. If you need a node sensor, run Tetragon and use `--source tetragon`; this mode answers "what is happening on
+  the host around my agents" with the same helper.
+
+### Overload: how the guard sheds load
+
+The ring buffer is shared and the Python reader is one thread (about 120,000 events a second on one core in a
+synthetic benchmark; less on a busy machine). When the buffer fills the guard sheds in a fixed order, so that what matters
+is the last thing lost:
+
+1. **Coalescing, always.** The hard layer drops a repeat of the same open (same agent, same file, same read-or-write) within
+   one second and counts it (`coalesced`). The key includes the inode and the hash of the file name, because inode numbers are
+   reused once a file is deleted. The first open of every file in every second is always reported.
+2. **Bulk events (read-only opens, payload and TLS events), over a quarter full:** each agent is held to a tenth of its
+   `--ebpf-rate` share, over half full to a hundredth.
+3. **Ordinary writes, deletes, renames, binds and sends, over half full:** the same, a hundredth of the share.
+4. **Never shed:** exec, connect, privilege changes, exit, and anything on the deny list. If even these cannot be stored,
+   that is `ringfull`, and with `--ebpf-on-loss trip` the agent is frozen and audited.
+
+Shed events are counted per agent (`limited`), not hidden.
+
+**Measured** with `scripts/loadtest_ebpf.py` (the real helper and collector; agents are Python processes running flat out
+on a 24-core WSL2 machine, so the agents compete with the guard for CPU; one run each, not a benchmark suite):
+
+| Workload | Python read | Lost (ring full) | Shed (`limited`) | Delivery lag p99 |
+|---|---|---|---|---|
+| 50 agents, 5,900 ops/s each, same files re-opened | 1,500/s | 0 | 0 | 13 ms |
+| 50 agents, 20,000 ops/s each, a new file every time (about 1M ops/s in total) | 48,000/s | 2,600 | 7.6 M | 310 ms |
+| 200 agents, same, 4,900 ops/s each | 10,700/s | 265,000 | 8.1 M | 1.9 s |
+
+Read this as: ordinary and heavy loops cost the guard almost nothing (coalescing), a million file operations a second from 50
+agents is survivable with about 0.03% of events lost, and **200 flat-out agents on 24 cores overwhelm it**: the agents leave
+the single Python reader too little CPU, the backlog grows to seconds and critical events start to be lost. Before this
+change the 50-agent unique-file run lost 3.4 million events and 2.5 million in the repetitive run. If you run that many agents
+on one host, give the guard dedicated CPUs (`taskset`/cgroup cpuset, a higher priority), run one helper per group of agents
+(one `cassandra` per cgroup), raise `--ebpf-loss-threshold` so a brief overload is counted and exported instead of
+freezing agents, and alert on `cassandra_kernel_agent_events_lost`.
+
 ### Many agents, loss and fairness
 
 Every agent shares one ring buffer, so one noisy agent could crowd out the others, and a lost event can be the one
@@ -301,8 +358,8 @@ Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
 ### Helper protocol
 
 stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `payload on|off`,
-`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `rate <N>`, `quit`.
-stdout, JSON lines: `{"type":"ready","probes":34}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
+`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `rate <N>`, `node <N>`, `quit`.
+stdout, JSON lines: `{"type":"ready","probes":65,"hard":3}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N,"coalesced":N}`
 every second, `{"type":"loss","root":PID,"ringfull":N,"limited":N}` (cumulative, only for agents that have lost events), `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
 `pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus, for the hard layer, `hard:true`, `denied:true` (refused and stopped) and `failed:<errno>` (an open that never reached the file), plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
 Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
@@ -320,7 +377,13 @@ Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in an
 | `exec_hard` | `path` | Hard layer: the resolved binary of an exec on the exec deny list. |
 | `io_uring` | `a0` (0 setup, 1 first enter, 2 register), `a1` | The submitted operations are not decoded. |
 | `tls_read`, `tls_write` | `a0` (bytes) | Rate limited to one per 250 ms per process; never shown as lines, used for taint. |
-| `setuid`, `ptrace`, `process_vm_writev`, `module`, `bpf`, `unshare`, `setns` | `a0`, `a1` | raw syscall arguments. |
+| `setuid`, `setgid`, `ptrace`, `process_vm_writev`, `module`, `bpf`, `unshare`, `setns`, `capset`, `keyctl`, `perf_event_open`, `kexec` | `a0`, `a1` | raw syscall arguments. `setuid` also covers `setresuid` and `setreuid`; `setgid` covers `setresgid`. |
+| `kill` | `a0` (signal), `a1` (target pid) | `kill`, `tkill`, `tgkill`. Rendered only when it is not a liveness probe (signal 0) or the process signalling itself. |
+| `symlink`, `link` | `path` (what it points at / the existing file), `path2` (the new name) | A hard link to a sensitive file is flagged: a rule on the link's name would not match it. |
+| `truncate`, `mknod`, `chown` | `path`, `arg` (length / mode / new owner) | Device nodes (`mknod` with a block or character mode) are flagged. |
+| `chroot` | `path`, `path2`, `a0` (0 chroot, 1 pivot_root) | `path2` is where the old root goes, for `pivot_root`. |
+| `socket` | `a0` (domain), `a1` (type) | Only raw, packet and netlink sockets; ordinary TCP/UDP/unix sockets are seen at `connect`/`bind`. |
+| `listen`, `accept` | `a0` (fd), `a1` (backlog) | `accept` covers `accept4`. |
 | `fork`, `exit` | | Used for tracking; never shown as lines. |
 
 ## Threat coverage and blind spots

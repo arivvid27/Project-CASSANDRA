@@ -24,9 +24,16 @@ from pathlib import Path
 
 NR = {
     "x86_64": dict(execveat=322, openat2=437, setresuid=117, process_vm_writev=311, init_module=175,
-                   finit_module=313, setns=308, renameat2=316, renameat=264, unlinkat=263, fchmodat=268),
+                   finit_module=313, setns=308, renameat2=316, renameat=264, unlinkat=263, fchmodat=268,
+                   kill=62, tkill=200, tgkill=234, symlink=88, symlinkat=266, link=86, linkat=265, truncate=76,
+                   mknod=133, mknodat=259, chown=92, fchownat=260, chroot=161, pivot_root=155, socket=41,
+                   listen=50, accept=43, accept4=288, keyctl=250, setreuid=113, setgid=106, setresgid=119,
+                   capset=126, perf_event_open=298),
     "aarch64": dict(execveat=281, openat2=437, setresuid=147, process_vm_writev=271, init_module=105,
-                    finit_module=273, setns=268, renameat2=276, renameat=38, unlinkat=35, fchmodat=53),
+                    finit_module=273, setns=268, renameat2=276, renameat=38, unlinkat=35, fchmodat=53,
+                    kill=129, tkill=130, tgkill=131, symlinkat=36, linkat=37, truncate=45, mknodat=33,
+                    fchownat=54, chroot=51, pivot_root=41, socket=198, listen=201, accept=202, accept4=242,
+                    keyctl=219, setreuid=145, setgid=144, setresgid=149, capset=91, perf_event_open=241),
 }.get(platform.machine(), {})
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -164,7 +171,69 @@ def build(d: Path) -> dict[str, tuple[str, callable]]:
         })
         for n in ("renameat_src", "renameat2_src"):
             (d / n).write_text("x")
+
+        # -- the wider hooks. Nothing here is destructive: processes are children started for the purpose, paths
+        # are scratch files, chroot/pivot_root name directories that do not exist (the entry is what is recorded),
+        # and kexec is not exercised at all (it can replace the running kernel).
+        for n in ("lnk_src", "trunc_me", "chown_me"):
+            (d / n).write_text("x" * 8)
+        uid, gid = os.getuid(), os.getgid()
+
+        def signalled(name, *extra):
+            child = subprocess.Popen(["/bin/sleep", "30"])
+            try:
+                sc(name, *(a if a != "PID" else child.pid for a in extra))
+            finally:
+                child.kill()
+                child.wait()
+
+        def listener(accept_name):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            s.listen(1)
+            s.setblocking(False)
+            sc(accept_name, s.fileno(), 0, 0, *([0] if accept_name == "accept4" else []))
+            s.close()
+
+        steps.update({
+            "kill": ("sent SIGTERM to pid", lambda: signalled("kill", "PID", 15)),
+            "tkill": ("sent SIGCONT to pid", lambda: signalled("tkill", "PID", 18)),
+            "tgkill": ("sent SIGCONT to pid", lambda: signalled("tgkill", "PID", "PID", 18)),
+            "symlinkat": ("created symlink " + f("slat_link") + " -> " + f("lnk_src"),
+                          lambda: sc("symlinkat", f("lnk_src"), -100, f("slat_link"))),
+            "linkat": ("created hard link " + f("lat_dst") + " of " + f("lnk_src"),
+                       lambda: sc("linkat", -100, f("lnk_src"), -100, f("lat_dst"), 0)),
+            "truncate": ("truncated " + f("trunc_me") + " to 0 bytes", lambda: sc("truncate", f("trunc_me"), 0)),
+            "mknodat": ("created a special file " + f("mknodat_fifo"), lambda: sc("mknodat", -100, f("mknodat_fifo"), 0o010600, 0)),
+            "fchownat": ("changed the owner of " + f("chown_me") + f" to uid {uid}", lambda: sc("fchownat", -100, f("chown_me"), uid, gid, 0)),
+            "chroot": ("chroot " + f("no-such-root"), lambda: sc("chroot", f("no-such-root"))),
+            "pivot_root": ("pivot_root " + f("no-such-new"), lambda: sc("pivot_root", f("no-such-new"), f("no-such-old"))),
+            "socket": ("opened a packet socket  [RAW NETWORK ACCESS]", lambda: _try(lambda: socket.socket(17, socket.SOCK_RAW, 0).close())),
+            "listen": ("started listening on fd", lambda: _listen_once()),
+            "accept": ("accepted a connection on fd", lambda: listener("accept")),
+            "accept4": ("accepted a connection on fd", lambda: listener("accept4")),
+            "keyctl": ("[KERNEL KEYRING]", lambda: sc("keyctl", 0, -2, 0)),  # KEYCTL_GET_KEYRING_ID, read only
+            "setreuid": ("[PRIVILEGE CHANGE]", lambda: sc("setreuid", uid, uid)),
+            "setgid": ("changed its group id to " + str(gid), lambda: sc("setgid", gid)),
+            "setresgid": ("changed its group id to " + str(gid), lambda: sc("setresgid", gid, gid, gid)),
+            "capset": ("changed its capabilities  [PRIVILEGE CHANGE]", lambda: sc("capset", 0, 0)),  # bad pointers: EFAULT
+            "perf_event_open": ("opened a perf event", lambda: sc("perf_event_open", 0, 0, -1, -1, 0)),  # NULL attr: EFAULT
+        })
+        if "symlink" in NR:  # the legacy calls: x86-64 only (arm64 has just the *at forms)
+            steps.update({
+                "symlink": ("created symlink " + f("sl_link") + " -> " + f("lnk_src"), lambda: sc("symlink", f("lnk_src"), f("sl_link"))),
+                "link": ("created hard link " + f("hl_dst") + " of " + f("lnk_src"), lambda: sc("link", f("lnk_src"), f("hl_dst"))),
+                "mknod": ("created a special file " + f("mknod_fifo"), lambda: sc("mknod", f("mknod_fifo"), 0o010600, 0)),
+                "chown": ("changed the owner of " + f("chown_me") + f" to uid {uid}", lambda: sc("chown", f("chown_me"), uid, gid)),
+            })
     return steps
+
+
+def _listen_once() -> None:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    s.close()
 
 
 # Prepended to ``python -c`` agents by the tests: poke a probe path until the test sees the kernel

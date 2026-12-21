@@ -20,6 +20,7 @@ import getpass
 import logging
 import os
 import queue
+import re
 import shlex
 import signal
 import threading
@@ -104,6 +105,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="With --ebpf: bulk events (read-only opens, payload and TLS events) one agent may emit per second "
         "before the kernel counts and drops the rest, so a noisy agent cannot starve the others "
         "(default 20000; 0 = unlimited). Execs, connects, writes, privilege changes and deny-list hits are never limited",
+    )
+    p.add_argument(
+        "--ebpf-loss-threshold",
+        type=int,
+        default=1,
+        metavar="N",
+        help="With --ebpf-on-loss trip: freeze an agent once N of its events were lost to a full ring buffer within 10 "
+        "seconds (default 1: any loss). Raise it on hosts where the guard can be overloaded by design, such as a "
+        "training cluster; losses below it are still counted and exported",
+    )
+    p.add_argument(
+        "--ebpf-node",
+        type=int,
+        nargs="?",
+        const=5000,
+        default=None,
+        metavar="N",
+        help="With --ebpf: node-wide mode. Also report security-relevant events of every process on the host, not just "
+        "guarded agents (every exec, privilege changes, injection, namespace, module and mount calls, connects), at most N a "
+        "second (default 5000 when given without a number). Observe only: nothing is ever refused or stopped for a "
+        "process that is not a guarded agent. With --auto-discover, an exec matching --match-cmd is picked up at once "
+        "instead of at the next scan",
     )
     p.add_argument(
         "--ebpf-on-loss",
@@ -393,6 +416,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--export-policy needs kernel telemetry (--ebpf or --source)")
     if args.snapshot_workspace != "off" and args.workspace is None and not args.agent_workspace:
         p.error("--snapshot-workspace needs --workspace (or --agent-workspace)")
+    if args.ebpf_loss_threshold < 1:
+        p.error("--ebpf-loss-threshold must be >= 1")
+    if args.ebpf_node is not None and not 0 <= args.ebpf_node <= 10_000_000:
+        p.error("--ebpf-node must be between 0 and 10000000")
+    if args.ebpf_node and args.source not in (None, "ebpf") and args.ebpf:
+        p.error("--ebpf-node needs the built-in eBPF helper (it is not available with --source tetragon/falco: they see the whole node already)")
     if args.ebpf_rate is not None and not 0 <= args.ebpf_rate <= 100_000_000:
         p.error("--ebpf-rate must be between 0 and 100000000")
     if args.snapshot_interval < 0:
@@ -564,7 +593,15 @@ def merged_events(
                     live[pid] = path
                 if path:
                     threading.Thread(target=pump, args=(pid, path), name=f"sniffer-{pid}", daemon=True).start()
-            stop.wait(discover.interval)
+            waited = 0.0  # also wakes at once when node-wide mode saw a matching exec
+            wake = collector.wake if collector is not None else None
+            while waited < discover.interval and not stop.is_set():
+                if wake is not None and wake.wait(0.25):
+                    wake.clear()
+                    break
+                if wake is None:
+                    stop.wait(0.25)
+                waited += 0.25
 
     for pid, path in agents:
         threading.Thread(target=pump, args=(pid, path), name=f"sniffer-{pid}", daemon=True).start()
@@ -817,6 +854,8 @@ def main(argv: list[str] | None = None) -> int:
                 collector.set_enforce(True)
             if args.ebpf_rate is not None:
                 collector.set_rate(args.ebpf_rate)
+            if args.ebpf_node:
+                collector.set_node(args.ebpf_node)
         except EbpfError as exc:
             logging.getLogger("cassandra").error("could not configure the kernel helper: %s", exc)
     try:
@@ -1059,6 +1098,7 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         collector.listeners.append(blocked)
 
         last_loss_trip: dict[int, float] = {}
+        loss_window: dict[int, tuple[float, int]] = {}  # agent -> (window start, events lost in it)
 
         def lost(root: int, ringfull: int, limited: int) -> None:
             """An agent's events did not reach us. Rate-limited ones were bulk reads the kernel chose to drop
@@ -1067,15 +1107,42 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             if not ringfull:
                 log.warning("agent %s exceeded its kernel event rate: %d bulk events dropped", root, limited)
                 return
+            now = time.monotonic()
+            start, count = loss_window.get(root, (now, 0))
+            if now - start > 10.0:
+                start, count = now, 0
+            count += ringfull
+            loss_window[root] = (start, count)
             log.error("agent %s: %d kernel events lost (ring buffer full)", root, ringfull)
-            if args.ebpf_on_loss != "trip" or time.monotonic() - last_loss_trip.get(root, -1e9) < 30.0:
+            if args.ebpf_on_loss != "trip" or count < args.ebpf_loss_threshold or now - last_loss_trip.get(root, -1e9) < 30.0:
                 return
-            last_loss_trip[root] = time.monotonic()
-            why = f"{ringfull} kernel events from this agent were lost (ring buffer full); fail closed"
+            last_loss_trip[root] = now
+            why = f"{count} kernel events from this agent were lost in 10 s (ring buffer full); fail closed"
             inbox.put(TelemetryEvent(root, f"[telemetry lost] {why}", intents.get(root, args.intent),
                                      workspaces.get(root, args.workspace), suspicion=why))
 
         collector.loss_listeners.append(lost)
+
+        if args.ebpf_node:
+            match = [re.compile(x) for x in (args.match_cmd or [])]
+            node_log = {"second": 0, "n": 0}
+
+            def node_event(ev: dict, r) -> None:
+                """A process that is not a guarded agent did something security relevant. Reported, never acted on."""
+                if ev.get("ev") == "exec" and match:
+                    cmd = " ".join(str(a) for a in ev.get("argv", [])) or str(ev.get("file", ""))
+                    if any(m.search(cmd) for m in match):
+                        collector.wake.set()  # discovery looks now, not at its next scan
+                if r is None or not r.flagged:
+                    return
+                now = int(time.monotonic())
+                if node_log["second"] != now:
+                    node_log["second"], node_log["n"] = now, 0
+                node_log["n"] += 1
+                if node_log["n"] <= 20:  # a storm of flagged events is a count, not a flood of records
+                    exporter.emit("node_event", pid=ev.get("pid"), comm=ev.get("comm"), kind=ev.get("ev"), line=r.text)
+
+            collector.node_listeners.append(node_event)
 
     if collector is not None:
         for pid in pids:
