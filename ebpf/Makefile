@@ -10,10 +10,10 @@ all: $(BUILD)/cassandra.bpf.o $(BUILD)/cassandra-hard.bpf.o $(BUILD)/cassandra-e
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/cassandra.bpf.o: cassandra.bpf.c cassandra_event.h | $(BUILD)
+$(BUILD)/cassandra.bpf.o: cassandra.bpf.c cassandra_event.h cassandra_loss.h | $(BUILD)
 	clang $(BPFFLAGS) -c $< -o $@
 
-$(BUILD)/cassandra-hard.bpf.o: cassandra-hard.bpf.c cassandra_event.h vmlinux_min.h | $(BUILD)
+$(BUILD)/cassandra-hard.bpf.o: cassandra-hard.bpf.c cassandra_event.h cassandra_loss.h vmlinux_min.h | $(BUILD)
 	clang $(BPFFLAGS) -c $< -o $@
 
 $(BUILD)/cassandra-ebpf: cassandra-ebpf.c cassandra_event.h | $(BUILD)

@@ -97,6 +97,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "of the current user, /etc/shadow, /etc/sudoers. Needs the hard layer (see docs/ebpf.md)",
     )
     p.add_argument(
+        "--ebpf-rate",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --ebpf: bulk events (read-only opens, payload and TLS events) one agent may emit per second "
+        "before the kernel counts and drops the rest, so a noisy agent cannot starve the others "
+        "(default 20000; 0 = unlimited). Execs, connects, writes, privilege changes and deny-list hits are never limited",
+    )
+    p.add_argument(
+        "--ebpf-on-loss",
+        choices=["trip", "warn"],
+        default="trip",
+        help="With --ebpf: what to do when an agent's events were lost because the ring buffer was full: "
+        "trip (default: freeze and audit it, since a lost event may have been the one that mattered) or warn",
+    )
+    p.add_argument(
         "--ebpf-deny",
         action="append",
         default=[],
@@ -377,6 +393,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--export-policy needs kernel telemetry (--ebpf or --source)")
     if args.snapshot_workspace != "off" and args.workspace is None and not args.agent_workspace:
         p.error("--snapshot-workspace needs --workspace (or --agent-workspace)")
+    if args.ebpf_rate is not None and not 0 <= args.ebpf_rate <= 100_000_000:
+        p.error("--ebpf-rate must be between 0 and 100000000")
     if args.snapshot_interval < 0:
         p.error("--snapshot-interval must be >= 0")
     args.match_cmd = args.match_cmd or _env_list("CASSANDRA_MATCH_CMD", "\n")
@@ -797,6 +815,8 @@ def main(argv: list[str] | None = None) -> int:
                 collector.deny(path, kind)
             if args.ebpf_enforce:
                 collector.set_enforce(True)
+            if args.ebpf_rate is not None:
+                collector.set_rate(args.ebpf_rate)
         except EbpfError as exc:
             logging.getLogger("cassandra").error("could not configure the kernel helper: %s", exc)
     try:
@@ -906,6 +926,9 @@ class Monitor:
             gauges["cassandra_kernel_up"] = 1 if self.collector.alive else 0
             for key, value in self.collector.stats().items():
                 gauges[f"cassandra_kernel_{key}"] = value
+            loss = self.collector.loss().values()
+            gauges["cassandra_kernel_agent_events_lost"] = sum(f for f, _ in loss)
+            gauges["cassandra_kernel_agent_events_rate_limited"] = sum(r for _, r in loss)
 
     def run(self, stop: threading.Event, interval: float = 2.0) -> None:
         while not stop.wait(interval):
@@ -1034,6 +1057,25 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             ))
 
         collector.listeners.append(blocked)
+
+        last_loss_trip: dict[int, float] = {}
+
+        def lost(root: int, ringfull: int, limited: int) -> None:
+            """An agent's events did not reach us. Rate-limited ones were bulk reads the kernel chose to drop
+            (reported); ring-buffer-full ones may have been anything, so by default the agent is frozen and audited."""
+            exporter.emit("kernel_events_lost", pid=root, ring_full=ringfull, rate_limited=limited)
+            if not ringfull:
+                log.warning("agent %s exceeded its kernel event rate: %d bulk events dropped", root, limited)
+                return
+            log.error("agent %s: %d kernel events lost (ring buffer full)", root, ringfull)
+            if args.ebpf_on_loss != "trip" or time.monotonic() - last_loss_trip.get(root, -1e9) < 30.0:
+                return
+            last_loss_trip[root] = time.monotonic()
+            why = f"{ringfull} kernel events from this agent were lost (ring buffer full); fail closed"
+            inbox.put(TelemetryEvent(root, f"[telemetry lost] {why}", intents.get(root, args.intent),
+                                     workspaces.get(root, args.workspace), suspicion=why))
+
+        collector.loss_listeners.append(lost)
 
     if collector is not None:
         for pid in pids:

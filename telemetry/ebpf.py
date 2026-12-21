@@ -382,6 +382,9 @@ class EbpfCollector:
         self._messages: list[str] = []
         # callables(root_pid, event_dict) run for every event of a guarded agent, outside the lock
         self.listeners: list = []
+        # callables(root_pid, ringfull, limited) run when an agent has newly lost events (the counts are new ones)
+        self.loss_listeners: list = []
+        self._loss: dict[int, tuple[int, int]] = {}
 
     # -- lifecycle -----------------------------------------------------------------------
 
@@ -513,6 +516,8 @@ class EbpfCollector:
             self._ready.set()
         elif kind == "stats":
             self._stats = {k: int(v) for k, v in ev.items() if k != "type"}
+        elif kind == "loss":
+            self._ingest_loss(ev)
         elif kind in ("warn", "error"):
             msg = str(ev.get("msg", ""))
             if len(msg) > 2000:  # a verifier log can run to megabytes: keep the end, where the reason is
@@ -523,6 +528,36 @@ class EbpfCollector:
                 self._warnings.append(msg)
         elif "ev" in ev:
             self.add_event(ev)
+
+    def _ingest_loss(self, ev: dict) -> None:
+        """The helper reports each agent's cumulative losses; tell the listeners only what is new."""
+        try:
+            root, full, limited = int(ev["root"]), int(ev.get("ringfull", 0)), int(ev.get("limited", 0))
+        except (KeyError, TypeError, ValueError):
+            return
+        with self._lock:
+            old_full, old_limited = self._loss.get(root, (0, 0))
+            self._loss[root] = (full, limited)
+        d_full, d_limited = max(0, full - old_full), max(0, limited - old_limited)
+        if not (d_full or d_limited):
+            return
+        for fn in list(self.loss_listeners):
+            try:
+                fn(root, d_full, d_limited)
+            except Exception:  # noqa: BLE001 - a listener must not stop the reader
+                log.exception("loss listener failed")
+
+    def loss(self) -> dict[int, tuple[int, int]]:
+        """Cumulative (ring buffer full, rate limited) event counts per guarded agent."""
+        with self._lock:
+            return dict(self._loss)
+
+    def set_rate(self, per_second: int) -> None:
+        """Bulk events (read-only opens, payload and TLS events) one agent may emit per second; 0 = unlimited.
+        Execs, connects, writes, deletes, privilege changes and deny-list hits are never limited."""
+        if not isinstance(per_second, int) or isinstance(per_second, bool) or not 0 <= per_second <= 100_000_000:
+            raise EbpfError("rate must be an integer between 0 and 100000000")
+        self._send(f"rate {per_second}")
 
     def add_event(self, ev: dict) -> None:
         root = ev.get("root")

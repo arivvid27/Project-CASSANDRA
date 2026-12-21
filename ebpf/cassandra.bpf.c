@@ -69,6 +69,8 @@ struct {
 	__type(value, u32);
 } ctl SEC(".maps");
 
+#include "cassandra_loss.h"
+
 /* Per-CPU scratch for payload parsing: the buffer, then the DNS name being assembled. */
 #define SCRATCH_LEN 512
 struct scratch {
@@ -166,14 +168,19 @@ static __always_inline void fill_hdr(struct cass_hdr *h, u16 type, u32 pid, u32 
 	bpf_get_current_comm(h->comm, sizeof(h->comm));
 }
 
-static __always_inline struct cass_event *begin(u16 type, u32 *pid_out)
+/* `bulk` events are subject to the agent's rate limit; everything else is always emitted. */
+static __always_inline struct cass_event *begin(u16 type, u32 *pid_out, int bulk)
 {
 	u32 pid, tid, root;
 	if (!resolve(&pid, &tid, &root))
 		return 0;
+	if (bulk && !rate_allow(root)) {
+		loss_note(root, 0);
+		return 0;
+	}
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -239,7 +246,7 @@ int on_fork(void *ctx)
 	bpf_map_update_elem(&gtracked, &child_global, &root, BPF_ANY);
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -255,7 +262,7 @@ int on_exit_group(struct sys_enter_ctx *ctx)
 {
 	u32 global = bpf_get_current_pid_tgid() >> 32;
 	u32 pid = 0;
-	struct cass_event *e = begin(EV_EXIT, &pid);
+	struct cass_event *e = begin(EV_EXIT, &pid, 0);
 	if (e) {
 		e->h.a0 = ctx->args[0];
 		finish(e);
@@ -272,7 +279,7 @@ static __always_inline int do_exec(const char *filename, const char *const *argv
 		return 0;
 	struct cass_exec_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -368,7 +375,8 @@ static __always_inline int do_open(const char *filename, long flags, long mode)
 {
 	if (hard_active())
 		return park_open(filename, flags, mode);
-	struct cass_event *e = begin(EV_OPEN, 0);
+	int bulk = (flags & O_ACCMODE) == 0 && !(flags & (O_CREAT | O_TRUNC));
+	struct cass_event *e = begin(EV_OPEN, 0, bulk);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), filename);
@@ -417,6 +425,14 @@ static __always_inline int open_exit(long ret)
 	struct cass_event *e = bpf_map_lookup_elem(&pending_open, &id);
 	if (!e)
 		return 0;
+	/* Only now is the event actually emitted (the hard hook claims the successful ones), so this is where a
+	 * read-only open is charged to the agent's rate: parking it must not cost a token. */
+	long fl = e->h.a0;
+	if ((fl & O_ACCMODE) == 0 && !(fl & (O_CREAT | O_TRUNC)) && !rate_allow(e->h.root)) {
+		loss_note(e->h.root, 0);
+		bpf_map_delete_elem(&pending_open, &id);
+		return 0;
+	}
 	if (ret < 0) { /* failed: report the attempt */
 		struct cass_event *out = bpf_ringbuf_reserve(&rb, sizeof(*out), 0);
 		if (out) {
@@ -425,7 +441,7 @@ static __always_inline int open_exit(long ret)
 			bpf_ringbuf_submit(out, 0);
 			bump(STAT_EMITTED);
 		} else {
-			bump(STAT_DROPPED);
+			RING_FULL(e->h.root);
 		}
 	}
 	/* ret >= 0 with the event still parked: the hard hook was not there to claim it (not attached
@@ -438,7 +454,7 @@ static __always_inline int open_exit(long ret)
 			bpf_ringbuf_submit(out, 0);
 			bump(STAT_EMITTED);
 		} else {
-			bump(STAT_DROPPED);
+			RING_FULL(e->h.root);
 		}
 	}
 	bpf_map_delete_elem(&pending_open, &id);
@@ -456,7 +472,7 @@ int on_openat2_exit(struct sys_exit_ctx *ctx) { return open_exit(ctx->ret); }
 
 static __always_inline int one_path(u16 type, const char *path, long a0)
 {
-	struct cass_event *e = begin(type, 0);
+	struct cass_event *e = begin(type, 0, 0);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), path);
@@ -479,7 +495,7 @@ int on_fchmodat(struct sys_enter_ctx *ctx) { return one_path(EV_CHMOD, (const ch
 
 static __always_inline int two_paths(u16 type, const char *a, const char *b)
 {
-	struct cass_event *e = begin(type, 0);
+	struct cass_event *e = begin(type, 0, 0);
 	if (!e)
 		return 0;
 	bpf_probe_read_user_str(e->s1, sizeof(e->s1), a);
@@ -503,7 +519,7 @@ static __always_inline int sock_event(u16 type, const void *uaddr, u32 len, long
 {
 	if (type == EV_CONNECT && hard_active())
 		return 0; /* security_socket_connect reports it from the kernel's own copy of the address */
-	struct cass_event *e = begin(type, 0);
+	struct cass_event *e = begin(type, 0, 0);
 	if (!e)
 		return 0;
 	read_sockaddr(e, uaddr, len);
@@ -583,9 +599,13 @@ static __always_inline const void *at_ptr(const struct scratch *sc, u32 i)
 
 static __always_inline void emit_name(u16 type, u32 pid, u32 tid, u32 root, const void *name, int from_scratch_b, u32 len)
 {
+	if (!rate_allow(root)) {
+		loss_note(root, 0);
+		return;
+	}
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -714,9 +734,13 @@ static __always_inline int tls_event(u16 type, long bytes)
 	if (last && now - *last < 250000000ULL)
 		return 0;
 	bpf_map_update_elem(&tls_last, &key, &now, BPF_ANY);
+	if (!rate_allow(root)) {
+		loss_note(root, 0);
+		return 0;
+	}
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -761,7 +785,7 @@ int tls_write(struct pt_regs *ctx) { return tls_event(EV_TLS_WRITE, PT_REGS_PARM
 
 static __always_inline int num_event(u16 type, long a0, long a1)
 {
-	struct cass_event *e = begin(type, 0);
+	struct cass_event *e = begin(type, 0, 0);
 	if (!e)
 		return 0;
 	e->h.a0 = a0;

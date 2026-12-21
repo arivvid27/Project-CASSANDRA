@@ -37,6 +37,7 @@ Everything runs offline and without a GPU:
 | `tests/test_discovery.py`, `tests/test_export.py`, `tests/test_privs.py`, `tests/test_daemon.py` | Daemon mode: agent discovery, every export sink, capability dropping (in a user namespace), and a full discover -> freeze -> seal -> export -> `SIGTERM` run |
 | `tests/test_deploy.py` | The systemd unit, compose file, Dockerfile, DaemonSet and release workflow keep the four-capability split and their hardening; `systemd-analyze verify` |
 | `tests/test_ebpf.py`, `tests/test_ebpf_matrix.py` | eBPF rendering and fail-closed paths (unprivileged); every probe against the real kernel (root) |
+| `tests/test_ebpf_loss.py` | Per-agent loss accounting and rate limiting: collector parsing and CLI (unprivileged); on a real kernel (root): a flood is limited and charged to the agent, no limit reports everything, exec/write/connect are never limited, a noisy agent does not limit a quiet one |
 | `tests/test_ebpf_hard.py` (+ `tests/io_uring_open.c`) | The hard layer: rendering, helper commands, CLI wiring (unprivileged); on a real kernel (root): symlink resolution, failed opens, io_uring opens, in-kernel refusal and `SIGSTOP`, exec deny |
 | `tests/test_open_mode.py` | Open mode: no/invalid/expired license still runs with all features; a valid license is honoured; the strict gate can be switched back on |
 

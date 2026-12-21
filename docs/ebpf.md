@@ -35,6 +35,8 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 | `--ebpf-loader COMMAND` | Run the helper this way (default: `sudo -n ebpf/build/cassandra-ebpf`, or no `sudo` as root). |
 | `--ebpf-enforce` | Hard layer: refuse deny-listed files/programs in the kernel and stop the process. |
 | `--ebpf-deny [open\|exec\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). |
+| `--ebpf-rate N` | Bulk events one agent may emit per second before the kernel counts and drops the rest (default 20000, 0 = unlimited). See [Many agents, loss and fairness](#many-agents-loss-and-fairness). |
+| `--ebpf-on-loss trip\|warn` | What to do when an agent's events were lost to a full ring buffer: `trip` (default) freezes and audits it, `warn` only reports. |
 | `--agent-cgroup PID=PATH` | Also attribute every process in this cgroup v2 directory to agent `PID` (containers, daemonised children). |
 
 ## Requirements
@@ -212,7 +214,35 @@ BPF LSM is compiled into that kernel but this layer does not depend on it.
 - Identical consecutive lines collapse to `... (x340)`.
 - If a window exceeds 4000 characters, benign lines are dropped first, flagged lines last.
 - The kernel counts events emitted, filtered and **dropped** (ring buffer full); the dashboard
-  shows them: `KERNEL: READY 1203 ev  4 dropped`.
+  shows them: `KERNEL: READY 1203 ev  4 dropped`. Losses are also charged to the agent that caused them, see below.
+
+### Many agents, loss and fairness
+
+Every agent shares one ring buffer, so one noisy agent could crowd out the others, and a lost event can be the one
+that mattered. Two mechanisms in `ebpf/cassandra_loss.h` (used by both BPF objects) deal with that:
+
+- **A fair share per agent.** Each agent (root pid) has a token bucket, `--ebpf-rate` events per second with a burst of
+  one second. It applies only to *bulk* events: read-only opens, DNS/SNI payload events, TLS events and failed read-only
+  opens. Execs, connects, writes and creates, deletes, renames, privilege changes, io_uring setup and every deny-list hit are
+  **never** limited, and the deny list is enforced before any of this, so a flood cannot be used to hide a refused file.
+  Reads over the limit are counted against the agent (`limited`), not silently lost.
+- **Loss is charged to the agent and acted on.** When the ring buffer is full the lost event is counted against the agent
+  that produced it (`ringfull`). The helper reports each agent's totals every second; with `--ebpf-on-loss trip` (default)
+  CASSANDRA freezes an agent whose events were lost and audits it (at most once per 30 s per agent), because it cannot know
+  what was in the missing events. `--ebpf-on-loss warn` only logs and exports `kernel_events_lost`.
+
+Limits: the bucket is approximate (no locking across CPUs). A flood of reads can use up an agent's budget so that a later
+*first* read of an interesting file is counted rather than reported; the deny list is the unconditional floor for the files
+you care about, and a high `--ebpf-rate` (or `0`) trades buffer pressure for completeness. The ring buffer is 8 MiB and
+shared; there is one reader (the helper's poll loop) and one JSON stream into Python, so total throughput is bounded by
+that pipe, not by the kernel hooks.
+
+Measured once on the WSL2 kernel (6.18), one process opening and closing the same file 150,000 times in a loop
+(`open()` is about 3.0 µs without probes): the tracepoint probes add about 1.2 µs per open, the hard layer on top about
+1.7 µs in total, and with the default rate (20,000/s) about 1.3 µs. At an unlimited rate the helper read all 150,001 events
+with none dropped; at the default rate it read 32,074 and counted 117,927 as `limited`. This is a single-run
+microbenchmark of one worst-case syscall, not a comparison with Tetragon (not run here), and it says nothing about
+many agents at once or a slow Python consumer.
 
 ### What is redacted
 
@@ -271,9 +301,9 @@ Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
 ### Helper protocol
 
 stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `payload on|off`,
-`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `quit`.
+`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `rate <N>`, `quit`.
 stdout, JSON lines: `{"type":"ready","probes":34}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N}`
-every second, `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
+every second, `{"type":"loss","root":PID,"ringfull":N,"limited":N}` (cumulative, only for agents that have lost events), `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
 `pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus, for the hard layer, `hard:true`, `denied:true` (refused and stopped) and `failed:<errno>` (an open that never reached the file), plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
 Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
 

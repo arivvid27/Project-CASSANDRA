@@ -369,7 +369,7 @@ Every event: `schema` (1), `time` (epoch seconds), `host` (node name), `event`, 
 
 Metrics: `cassandra_events_total{event=...}`, `cassandra_agents_guarded`, `cassandra_agents_frozen`,
 `cassandra_agents_quarantined`, `cassandra_incidents_total`, `cassandra_kernel_up`,
-`cassandra_kernel_emitted|dropped|filtered`, `cassandra_export_dropped_total`,
+`cassandra_kernel_emitted|dropped|filtered`, `cassandra_kernel_agent_events_lost`, `cassandra_kernel_agent_events_rate_limited`, `cassandra_export_dropped_total`,
 `cassandra_export_errors_total{sink=...}`, `cassandra_uptime_seconds`.
 
 Useful alerts: `increase(cassandra_events_total{event="incident"}[5m]) > 0`,

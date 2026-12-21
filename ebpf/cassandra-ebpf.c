@@ -34,7 +34,10 @@
 #include "cassandra_event.h"
 
 static volatile sig_atomic_t stop;
-static struct bpf_map *tracked_map, *cgroups_map, *stats_map, *ctl_map;
+static struct bpf_map *tracked_map, *cgroups_map, *stats_map, *ctl_map, *loss_map;
+
+/* Bulk events per second one agent may emit before the rest are counted and dropped (0: unlimited). */
+#define DEFAULT_RATE 20000u
 static struct bpf_object *g_obj, *g_hard;
 static struct bpf_map *deny_map; /* deny_paths of the hard object; NULL when it is not loaded */
 static int hard_attached;
@@ -246,6 +249,30 @@ static void emit_stats(void)
 	fflush(stdout);
 }
 
+/* Per-agent losses (cumulative), for agents that have any: the userspace freezes an agent that lost events. */
+static void emit_loss(void)
+{
+	if (!loss_map)
+		return;
+	__u32 key, next;
+	int have = bpf_map__get_next_key(loss_map, NULL, &key, sizeof(key)) == 0;
+	while (have) {
+		struct cass_loss l;
+		if (!bpf_map__lookup_elem(loss_map, &key, sizeof(key), &l, sizeof(l), 0) && (l.ringfull || l.limited))
+			printf("{\"type\":\"loss\",\"root\":%u,\"ringfull\":%llu,\"limited\":%llu}\n", key,
+			       (unsigned long long)l.ringfull, (unsigned long long)l.limited);
+		have = bpf_map__get_next_key(loss_map, &key, &next, sizeof(key)) == 0;
+		key = next;
+	}
+	fflush(stdout);
+}
+
+static void set_rate(unsigned rate)
+{
+	__u32 key = CTL_RATE;
+	bpf_map__update_elem(ctl_map, &key, sizeof(key), &rate, sizeof(rate), BPF_ANY);
+}
+
 static int track_pid(unsigned pid, int add)
 {
 	__u32 key = pid;
@@ -336,7 +363,7 @@ static int set_deny(const char *prefix, __u32 rule)
  */
 static int load_hard(const char *path, struct bpf_object *main_obj, const struct cass_cfg *cfg)
 {
-	static const char *const shared[] = { "rb", "tracked", "gtracked", "cgroups", "stats", "ctl", "pending_open" };
+	static const char *const shared[] = { "rb", "tracked", "gtracked", "cgroups", "stats", "ctl", "pending_open", "agent_loss", "agent_rate" };
 	struct bpf_object *obj = bpf_object__open_file(path, NULL);
 	if (!obj) {
 		say("warn", "hard kernel layer not loaded: cannot open %s: %s", path, strerror(errno));
@@ -426,6 +453,13 @@ static void handle_command(char *line)
 			__u32 key = CTL_ENFORCE, on = !strcmp(line + 8, "on");
 			bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY);
 		}
+	} else if (!strncmp(line, "rate ", 5)) {
+		char *end;
+		unsigned long v = strtoul(line + 5, &end, 10);
+		if (end == line + 5 || *end || v > 100000000UL)
+			say("error", "usage: rate <bulk events per second per agent, 0 = unlimited>");
+		else
+			set_rate((unsigned)v);
 	} else if (!strncmp(line, "uprobe ", 7)) {
 		struct stat st;
 		if (stat(line + 7, &st) || !S_ISREG(st.st_mode))
@@ -502,7 +536,7 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 
 static void usage(void)
 {
-	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check] [--no-hard]\n");
+	fprintf(stderr, "usage: cassandra-ebpf [--obj FILE (development only)] [--pid N]... [--cgroup PATH=ROOT_PID]... [--check] [--no-hard] [--rate N]\n");
 }
 
 int main(int argc, char **argv)
@@ -524,6 +558,7 @@ int main(int argc, char **argv)
 	}
 	const char *obj_path = default_obj;
 	int no_hard = 0;
+	unsigned rate = DEFAULT_RATE;
 	unsigned pids[64];
 	const char *cgs[64];
 	unsigned cg_roots[64];
@@ -547,6 +582,8 @@ int main(int argc, char **argv)
 		}
 		else if (!strcmp(argv[i], "--check"))
 			check_only = 1;
+		else if (!strcmp(argv[i], "--rate") && i + 1 < argc)
+			rate = (unsigned)strtoul(argv[++i], NULL, 10);
 		else if (!strcmp(argv[i], "--no-hard"))
 			no_hard = 1;
 		else {
@@ -598,6 +635,7 @@ int main(int argc, char **argv)
 	ctl_map = bpf_object__find_map_by_name(obj, "ctl");
 	cgroups_map = bpf_object__find_map_by_name(obj, "cgroups");
 	stats_map = bpf_object__find_map_by_name(obj, "stats");
+	loss_map = bpf_object__find_map_by_name(obj, "agent_loss");
 	struct bpf_map *rb_map = bpf_object__find_map_by_name(obj, "rb");
 	if (!tracked_map || !cgroups_map || !stats_map || !rb_map || !ctl_map) {
 		say("error", "object is missing a required map");
@@ -606,6 +644,7 @@ int main(int argc, char **argv)
 
 	int attached = 0;
 	struct bpf_program *prog;
+	set_rate(rate);
 	{
 		__u32 key = 0, on = 1;
 		bpf_map__update_elem(ctl_map, &key, sizeof(key), &on, sizeof(on), BPF_ANY); /* payload inspection on */
@@ -677,10 +716,12 @@ int main(int argc, char **argv)
 		if (time(NULL) != last_stats) {
 			last_stats = time(NULL);
 			emit_stats();
+			emit_loss();
 		}
 	}
 	ring_buffer__poll(rb, 0);
 	emit_stats();
+	emit_loss();
 	ring_buffer__free(rb);
 	if (g_hard)
 		bpf_object__close(g_hard);

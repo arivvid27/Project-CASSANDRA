@@ -91,6 +91,8 @@ struct {
 	__type(value, u32);
 } ctl SEC(".maps");
 
+#include "cassandra_loss.h"
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 4096);
@@ -177,11 +179,15 @@ static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
 	return 1;
 }
 
-static __always_inline struct cass_event *begin(u16 type, u32 pid, u32 tid, u32 root, u16 flags)
+static __always_inline struct cass_event *begin(u16 type, u32 pid, u32 tid, u32 root, u16 flags, int bulk)
 {
+	if (bulk && !rate_allow(root)) {
+		loss_note(root, 0);
+		return 0;
+	}
 	struct cass_event *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
 	if (!e) {
-		bump(STAT_DROPPED);
+		RING_FULL(root);
 		return 0;
 	}
 	__builtin_memset(&e->h, 0, sizeof(e->h));
@@ -295,7 +301,7 @@ int BPF_PROG(hard_file_open, struct file *file, int ret)
 	}
 	int denied = hit && ctl_get(CTL_ENFORCE);
 	int err = enforce(pid, hit);
-	struct cass_event *e = begin(is_exec ? EV_EXEC_HARD : EV_OPEN, pid, tid, root, denied ? HF_DENIED : 0);
+	struct cass_event *e = begin(is_exec ? EV_EXEC_HARD : EV_OPEN, pid, tid, root, denied ? HF_DENIED : 0, !is_exec && !write && !hit);
 	if (e) {
 		e->h.a0 = flags;
 		e->h.a1 = BPF_CORE_READ(file, f_mode);
@@ -318,7 +324,7 @@ int BPF_PROG(hard_socket_connect, struct socket *sock, struct sockaddr *address,
 	u16 family = BPF_CORE_READ(address, sa_family);
 	if (family != AF_INET && family != AF_INET6 && family != AF_UNIX)
 		return 0;
-	struct cass_event *e = begin(EV_CONNECT, pid, tid, root, 0);
+	struct cass_event *e = begin(EV_CONNECT, pid, tid, root, 0, 0);
 	if (!e)
 		return 0;
 	e->h.family = family;
@@ -355,7 +361,7 @@ int BPF_KPROBE(hard_commit_creds, struct cred *new)
 	int admin = (new_caps >> 21) & 1;
 	if (!to_root && !(admin && old_euid != 0))
 		return 0;
-	struct cass_event *e = begin(EV_SETUID, pid, tid, root, 0);
+	struct cass_event *e = begin(EV_SETUID, pid, tid, root, 0, 0);
 	if (!e)
 		return 0;
 	e->h.a0 = new_euid;

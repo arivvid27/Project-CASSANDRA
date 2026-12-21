@@ -55,6 +55,7 @@ enum cass_ctl {
 	CTL_PAYLOAD, /* inspect write()/send payloads for DNS and SNI */
 	CTL_ENFORCE, /* hard layer: refuse and SIGSTOP on a deny-list hit (off: observe only) */
 	CTL_HARD, /* the hard layer is attached: the tracepoint open/connect probes stand down */
+	CTL_RATE, /* bulk events per second each agent may emit (0: unlimited); see cassandra_loss.h */
 	CTL_MAX,
 };
 
@@ -63,6 +64,12 @@ enum cass_stat {
 	STAT_DROPPED, /* ring buffer full */
 	STAT_FILTERED, /* benign read-only opens dropped in the kernel */
 	STAT_MAX,
+};
+
+/* Events one agent lost, by cause. Read by the loader, which reports them so the userspace can react. */
+struct cass_loss {
+	u64 ringfull; /* the ring buffer was full: an event of any kind (even an exec) is gone */
+	u64 limited; /* the agent exceeded its bulk rate (CTL_RATE): only read-only opens, payload and TLS events */
 };
 
 /* Written into the object's .rodata by the loader before the programs are loaded. */

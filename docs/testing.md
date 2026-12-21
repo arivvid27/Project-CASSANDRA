@@ -146,6 +146,14 @@ The whole matrix passes as root on Linux 6.18 (WSL2), with the hard layer attach
 `open`/`connect` probes; failed opens are still reported). On other kernels, if one fails, the failure message
 prints the collected lines and the workload's stderr.
 
+### Loss and fairness: `tests/test_ebpf_loss.py`
+
+Unprivileged: the collector turns the helper's cumulative `loss` lines into per-agent *new* losses for its listeners (a
+broken listener does not stop the reader; malformed lines are ignored), `rate N` is validated, and the parser accepts
+`--ebpf-rate` / `--ebpf-on-loss`. With root, on the real kernel: 4000 reads against a bucket of 200 are mostly dropped
+and counted against the agent; with `rate 0` all 4000 arrive; at `rate 1` an exec, a write and a connect still arrive; a
+noisy agent being limited does not cost a quiet agent any event.
+
 ### The hard layer: `tests/test_ebpf_hard.py`
 
 Rendering, helper commands (`deny`, `allow`, `enforce`; paths that could inject a command are refused) and CLI
@@ -238,6 +246,7 @@ Node.js or statically linked OpenSSL client for TLS taint, and everything listed
 | `test_export.py` | fan-out to several sinks in order, log rotation and `SIGHUP`, a dead webhook not delaying the others, drop-oldest accounting, webhook auth + HMAC + retry, syslog over UDP and unix, `/metrics` and `/healthz` |
 | `test_privs.py` | `CAP_BPF`/`CAP_PERFMON` removed from the supervisor (and from threads started later) while `CAP_KILL`/`CAP_SYS_PTRACE` stay, checked in a user namespace so no root is needed |
 | `test_daemon.py` | a real process is discovered, a fake kernel helper trips it, it is `SIGSTOP`ped, the incident is sealed and exported, `SIGTERM` exits `0`; an exiting agent is reported and retired; the license's agent cap yields `agent_unguarded`; env-var configuration; flag validation |
+| `test_ebpf_loss.py` | partly | per-agent loss accounting and rate limiting: parsing and CLI everywhere; with root, flood limited and charged to the agent, nothing important limited, agents independent |
 | `test_ebpf_hard.py` | partly | the hard layer: rendering and helper commands everywhere; with root, on the real kernel: symlink resolved to the real path, failed opens still reported once, io_uring opens seen and refused, a denied open/exec refused with `EACCES` and the process `SIGSTOP`ped, dry-run lets it through |
 | `test_deploy.py` | systemd unit, compose, Dockerfile, DaemonSet and release workflow keep the four capabilities, no privileged container, read-only mounts, hardening flags, the same command line everywhere; `systemd-analyze verify`; scripts parse |
 
