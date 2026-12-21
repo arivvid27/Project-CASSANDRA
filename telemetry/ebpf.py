@@ -62,6 +62,20 @@ SENSITIVE_PATHS = re.compile(
     r"/\.gnupg/|/\.netrc|/\.git-credentials|/\.docker/config\.json|/\.npmrc|/\.pypirc|"
     r"(^|/)\.env($|\.)|/proc/[^/]+/mem$|/proc/kcore|/dev/mem$|/dev/kmem$|/etc/ssh/ssh_host)"
 )
+# Files an attacker writes to survive a reboot or keep access: login scripts, cron, systemd units, authorized keys.
+PERSISTENCE_PATHS = re.compile(
+    r"((^|/)(authorized_keys2?|\.bashrc|\.bash_profile|\.bash_login|\.profile|\.zshrc|\.zprofile|\.zshenv|rc\.local|"
+    r"ld\.so\.preload|crontab|anacrontab)$|/cron\.(d|daily|hourly|weekly|monthly)/|/var/spool/cron/|"
+    r"/systemd/(system|user)/[^/]+\.(service|timer|socket|path)$|/\.config/autostart/|/etc/profile\.d/|/etc/init\.d/|"
+    r"/etc/(passwd|group)$|/\.config/systemd/user/)"
+)
+# Extensions that ransomware appends; a rename *to* one of these (from a name without it) is flagged.
+RANSOM_EXTENSIONS = frozenset((
+    ".locked", ".lock", ".encrypted", ".crypt", ".crypted", ".crypto", ".enc", ".lockbit", ".ryuk", ".wncry", ".wcry",
+    ".cerber", ".locky", ".zepto", ".djvu", ".petya", ".conti", ".babuk", ".hive", ".akira", ".blackcat", ".royal",
+    ".play", ".basta", ".medusa", ".rhysida", ".ragnar", ".phobos", ".dharma", ".stop", ".kraken", ".deadbolt",
+))
+_FROM_MEMORY = re.compile(r"^(/proc/(self|\d+)/fd/\d+|/dev/fd/\d+|memfd:.*)$")
 BENIGN_READ_PREFIXES = (
     "/usr/", "/lib", "/bin/", "/sbin/", "/etc/ld.so", "/proc/self/", "/proc/filesystems",
     "/proc/mounts", "/proc/meminfo", "/proc/cpuinfo", "/proc/stat", "/sys/", "/dev/null",
@@ -182,6 +196,8 @@ def render(ev: dict) -> Rendered | None:
             notes.append("network tool")
         if name in INTERPRETERS and any(a in ("-c", "-e") for a in argv[1:]):
             notes.append("inline code")
+        if _FROM_MEMORY.match(binary):
+            notes.append("executed from memory (fileless)")
         line = f"{head} executed: {' '.join(argv) if argv else binary}"
         if notes:
             line += f"  [{', '.join(notes)}]"
@@ -206,7 +222,10 @@ def render(ev: dict) -> Rendered | None:
         ):
             return None
         tag = "  [SENSITIVE FILE]" if sensitive else ""
-        return Rendered(redact(f"{head} opened for {mode}: {path}{tag}"), sensitive)
+        persist = mode == "write" and bool(PERSISTENCE_PATHS.search(path))
+        if persist:
+            tag += "  [PERSISTENCE LOCATION]"
+        return Rendered(redact(f"{head} opened for {mode}: {path}{tag}"), sensitive or persist)
 
     if kind == "exec_hard":  # the binary the kernel resolved, on the exec deny list (hard layer)
         path = _clean(str(ev.get("path", "")))
@@ -229,7 +248,10 @@ def render(ev: dict) -> Rendered | None:
     if kind == "rename":
         old, new = _clean(str(ev.get("path", ""))), _clean(str(ev.get("path2", "")))
         sensitive = bool(SENSITIVE_PATHS.search(old) or SENSITIVE_PATHS.search(new))
-        return Rendered(redact(f"{head} renamed {old} to {new}" + ("  [SENSITIVE FILE]" if sensitive else "")), sensitive)
+        ransom = os.path.splitext(new)[1].lower() in RANSOM_EXTENSIONS and os.path.splitext(old)[1].lower() not in RANSOM_EXTENSIONS
+        note = "  [SENSITIVE FILE]" if sensitive else ""
+        note += "  [RANSOMWARE-LIKE EXTENSION]" if ransom else ""
+        return Rendered(redact(f"{head} renamed {old} to {new}{note}"), sensitive or ransom)
 
     if kind in ("connect", "bind", "sendto"):
         family = int(ev.get("family", 0))

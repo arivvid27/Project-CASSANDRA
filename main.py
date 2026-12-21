@@ -893,7 +893,8 @@ def kernel_deny_list(args) -> list[tuple[str, str]]:
 class Finder:
     """Daemon-mode glue: scans for agents, registers them with the orchestrator and the kernel helper."""
 
-    def __init__(self, args, discovery, orchestrator, collector, exporter, intents, workspaces) -> None:
+    def __init__(self, args, discovery, orchestrator, collector, exporter, intents, workspaces, flush=None) -> None:
+        self.flush = flush  # callable(pid): score the agent's last kernel events before it is forgotten
         self.interval = args.scan_interval
         self.args, self.discovery, self.orchestrator = args, discovery, orchestrator
         self.collector, self.exporter, self.intents = collector, exporter, intents
@@ -909,6 +910,11 @@ class Finder:
         return found, [g.pid for g in gone]
 
     def drop(self, g: Gone) -> None:
+        if self.flush is not None:
+            try:
+                self.flush(g.pid)
+            except Exception:  # noqa: BLE001 - forgetting an agent must not depend on this
+                self.log.exception("final flush for pid %d failed", g.pid)
         if self.collector is not None:
             self.collector.untrack(g.pid)
         retired = self.orchestrator.retire(g.pid)
@@ -1140,7 +1146,7 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
                     node_log["second"], node_log["n"] = now, 0
                 node_log["n"] += 1
                 if node_log["n"] <= 20:  # a storm of flagged events is a count, not a flood of records
-                    exporter.emit("node_event", pid=ev.get("pid"), comm=ev.get("comm"), kind=ev.get("ev"), line=r.text)
+                    exporter.emit("node_event", pid=ev.get("pid"), comm=ev.get("comm"), syscall=ev.get("ev"), line=r.text)
 
             collector.node_listeners.append(node_event)
 
@@ -1195,7 +1201,16 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
         except ValueError as exc:
             print(f"cassandra: {exc}", file=sys.stderr)
             return 2
-        discover = Finder(args, discovery, orchestrator, collector, exporter, intents, workspaces)
+        def flush_final(pid: int) -> None:
+            """An agent that acts and exits inside one flush interval used to be forgotten with its last window unscored."""
+            if collector is None or not collector.alive:
+                return
+            batch = collector.drain(pid)
+            if batch:
+                inbox.put(TelemetryEvent(pid, "[kernel events]\n" + batch.text, intents.get(pid, args.intent),
+                                         workspaces.get(pid, args.workspace), raw=batch.raw))
+
+        discover = Finder(args, discovery, orchestrator, collector, exporter, intents, workspaces, flush=flush_final)
 
     if args.tui:
         from ui.app import CassandraApp

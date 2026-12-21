@@ -193,3 +193,14 @@ def test_every_new_hook_fires_for_an_agent(tmp_path):
     assert sym["path"] == str(tmp_path / "f") and sym["path2"] == str(tmp_path / "sym")
     kill = next(e for e in parsed if e.get("ev") == "kill")
     assert kill["a0"] == 15
+
+
+def test_no_exporter_call_passes_a_field_that_collides_with_emits_own_arguments():
+    """Exporter.emit(kind, **fields): a field named `kind` raises TypeError, and a listener's try/except would hide it."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(main.__file__)).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "emit" and node.args:
+            assert "kind" not in {k.arg for k in node.keywords}, f"line {node.lineno}: emit() with a kind= field"

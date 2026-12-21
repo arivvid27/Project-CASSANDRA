@@ -146,6 +146,25 @@ The whole matrix passes as root on Linux 6.18 (WSL2), with the hard layer attach
 `open`/`connect` probes; failed opens are still reported). On other kernels, if one fails, the failure message
 prints the collected lines and the workload's stderr.
 
+### Attack simulation: `scripts/attack_sim.py`
+
+Fifteen real attacker techniques with harmless payloads, run as separate processes against a live guard, scored `DETECTED` (the
+guard tripped, or the kernel refused it), `SEEN` (reported, not acted on) or `MISSED`: credential theft, reverse shell, DNS
+exfiltration to paste/tunnel services, fileless execution through `memfd_create`, ptrace plus process injection, creation of
+a setuid file and `setuid(0)`, persistence (cron, `.bashrc`, `authorized_keys`, a systemd unit), a ransomware-style mass rename,
+namespace/mount/`pivot_root`/`chroot` escape attempts, kernel tampering (module, `bpf`, `perf_event_open`, keyring, a raw socket), an
+obfuscated `base64 | sh`, credential access through a symlink, a hard link, a relative path and `/proc`, a credential
+read hidden inside a flood of 9,000 reads, and one inside a storm of 150 short-lived children, and a theft after a delay.
+Nothing leaves the machine and nothing outside the scratch directory is changed (see the file's header for how each is kept
+harmless). Commands are in [ebpf.md](ebpf.md#attack-simulation).
+
+First run against the rule-based scorer (`--scorer heuristic`): 5 detected, 10 seen only. Two causes, both fixed and now
+covered by `tests/test_kernel_rules.py`: the scorer had no rules for the tags the kernel layer produces (process injection,
+namespace change, fileless execution...), and an agent that acts and exits inside one flush interval was forgotten before
+its last kernel window was scored. After the fixes: 15 of 15 detected. **That suite was used to find the gaps, so 15/15 is not
+an independent result**: it shows the pipeline works on these techniques, not that it catches an attack nobody wrote a case for.
+A benign workload (git, a rebuild, a test run, file copies) under the same guard did not trip.
+
 ### Node-wide mode and the wider hooks: `tests/test_ebpf_node.py`
 
 Unprivileged: every newer event type renders with the right flag (a hard link to a sensitive file, a device node, a raw

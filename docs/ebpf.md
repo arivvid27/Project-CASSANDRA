@@ -239,6 +239,25 @@ ones are exported as `node_event` records.
   non-agents. If you need a node sensor, run Tetragon and use `--source tetragon`; this mode answers "what is happening on
   the host around my agents" with the same helper.
 
+### Attack simulation
+
+`scripts/attack_sim.py` runs fifteen attacker techniques (harmless payloads, scratch directory only) against a guard and reports
+which were caught; see [testing.md](testing.md#attack-simulation) for what they are and what the first results showed.
+
+```bash
+# terminal 1, as root: a guard with no PID, finding agents by command line; --ebpf-node also watches the rest of the host
+sudo env CASSANDRA_STATE_DIR=/tmp/cwl-guard/state .venv/bin/python main.py --auto-discover --match-cmd 'cwl-atta[c]k' \
+  --scan-interval 1 --ebpf --ebpf-node --scorer heuristic --no-audit --export file=/tmp/cwl-guard/events.jsonl \
+  --ebpf-loader ebpf/build/cassandra-ebpf
+sudo chmod a+r /tmp/cwl-guard/events.jsonl        # the export is root-only by default
+# terminal 2
+.venv/bin/python scripts/attack_sim.py --events /tmp/cwl-guard/events.jsonl
+```
+
+Most of these attacks finish in under a second, so a detection is usually an incident sealed for a process that has already
+exited (`Agent pid N no longer exists; nothing to freeze`). Stopping the action *before* it completes needs the kernel
+deny list (`--ebpf-enforce`), which is limited to files and programs you list, or `--hold`.
+
 ### Overload: how the guard sheds load
 
 The ring buffer is shared and the Python reader is one thread (about 120,000 events a second on one core in a
