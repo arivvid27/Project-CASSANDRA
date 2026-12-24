@@ -178,6 +178,10 @@ class Rendered:
 
 
 BLOCKED_NOTE = "[BLOCKED IN KERNEL: refused with EACCES and the process was stopped]"
+_CHANGE_VERBS = {
+    "unlink": "delete", "rename": "rename or replace", "link": "hard link", "truncate": "truncate",
+    "chmod": "change the mode of", "chown": "change the owner of",
+}
 
 
 def render(ev: dict) -> Rendered | None:
@@ -186,6 +190,19 @@ def render(ev: dict) -> Rendered | None:
     pid = ev.get("pid", "?")
     comm = _clean(str(ev.get("comm", "")))
     head = f"[kernel] pid={pid} ({comm})"
+
+    if ev.get("hard") and ev.get("denied"):
+        if kind in _CHANGE_VERBS:  # the hook knows the entry's name; the syscall probe reports the path asked for
+            name = _clean(str(ev.get("path", "")))
+            return Rendered(redact(f"{head} tried to {_CHANGE_VERBS[kind]} protected entry '{name}'  {BLOCKED_NOTE}"), True)
+        if kind in ("connect", "sendto"):
+            what = "connect to" if kind == "connect" else "send data to"
+            return Rendered(f"{head} tried to {what} {_clean(str(ev.get('addr', '')))}:{ev.get('port', 0)}  {BLOCKED_NOTE}", True)
+        if kind in ("kill", "ptrace"):
+            what = "signal" if kind == "kill" else "attach to"
+            return Rendered(f"{head} tried to {what} the CASSANDRA guard (pid {ev.get('a1')})  {BLOCKED_NOTE}", True)
+    elif ev.get("hard") and kind in _CHANGE_VERBS:
+        return None  # a rule hit while not enforcing: the syscall probe already reports the operation
 
     if kind == "exec":
         argv = [_clean(str(a)) for a in ev.get("argv", [])]
@@ -459,6 +476,11 @@ class EbpfCollector:
         self._lock = threading.Lock()
         self._agents: dict[int, _Agent] = {}
         self._ready = threading.Event()
+        self._write_lock = threading.Lock()
+        self._members_lock = threading.Lock()  # one membership query at a time
+        self._members_reply: tuple[int, list[int]] | None = None
+        self._members_ready = threading.Event()
+        self.pinned = 0  # probes pinned to outlive this process (persist on)
         self._dead = threading.Event()
         self._reason = ""
         self._stats: dict[str, int] = {}
@@ -534,7 +556,7 @@ class EbpfCollector:
         try:
             if proc.stdin:
                 proc.stdin.close()  # EOF tells the helper to detach and exit
-            proc.wait(timeout=3)
+            proc.wait(timeout=30)
         except Exception:  # noqa: BLE001
             proc.terminate()
         self._dead.set()
@@ -546,8 +568,9 @@ class EbpfCollector:
         if proc is None or proc.stdin is None or self._dead.is_set():
             raise EbpfError("kernel telemetry helper is not running")
         try:
-            proc.stdin.write(command + "\n")
-            proc.stdin.flush()
+            with self._write_lock:
+                proc.stdin.write(command + "\n")
+                proc.stdin.flush()
         except (OSError, ValueError) as exc:
             raise EbpfError(f"cannot talk to the kernel telemetry helper: {exc}") from exc
 
@@ -572,7 +595,7 @@ class EbpfCollector:
         """Put a resolved-path prefix on the kernel deny list (hard layer). ``kind``: open, exec or both.
         Directories should end in '/'. Nothing is refused until ``set_enforce(True)``; until then a hit
         is only reported."""
-        if kind not in ("open", "exec", "both"):
+        if kind not in ("open", "exec", "write", "both"):
             raise EbpfError(f"unknown deny kind {kind!r}")
         if not prefix.startswith("/") or len(prefix) >= 256 or any(c in prefix for c in "\r\n\0"):
             raise EbpfError(f"invalid deny path {prefix!r}")
@@ -582,6 +605,50 @@ class EbpfCollector:
         if not prefix.startswith("/") or any(c in prefix for c in "\r\n\0"):
             raise EbpfError(f"invalid path {prefix!r}")
         self._send(f"allow {prefix}")
+
+    def net_rule(self, action: str, cidr: str) -> None:
+        """``deny`` or ``allow`` an address or CIDR for guarded agents (hard layer); the longest prefix wins."""
+        if action not in ("deny", "allow"):
+            raise EbpfError(f"unknown network action {action!r}")
+        try:
+            net = ipaddress.ip_network(cidr, strict=False)
+        except ValueError as exc:
+            raise EbpfError(f"invalid address or CIDR {cidr!r}") from exc
+        self._send(f"net {action} {net}")
+
+    def net_default(self, action: str) -> None:
+        """``deny``: refuse every destination no allow rule covers (loopback and unix sockets excepted)."""
+        if action not in ("deny", "allow"):
+            raise EbpfError(f"unknown network action {action!r}")
+        self._send(f"net default {action}")
+
+    def protect(self, pid: int) -> None:
+        """No guarded agent may signal or ptrace ``pid`` (needs enforcement on to refuse)."""
+        self._send(f"protect {int(pid)}")
+
+    def persist(self, enabled: bool) -> None:
+        """Pin the probes so tracking and deny rules survive this process; False removes all pins."""
+        self._send("persist on" if enabled else "persist off")
+
+    def members(self, root: int, timeout: float = 1.0) -> list[int]:
+        """Every process the kernel attributes to agent ``root``, detached ones included. Empty if the
+        helper cannot say (not running, or no hard layer)."""
+        with self._members_lock:
+            self._members_reply = None
+            self._members_ready.clear()
+            try:
+                self._send(f"members {int(root)}")
+            except EbpfError:
+                return []
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and not self._dead.is_set():
+                if self._members_ready.wait(0.05):
+                    reply = self._members_reply
+                    if reply and reply[0] == root:
+                        return reply[1]
+                    self._members_ready.clear()
+        log.warning("kernel process family of pid %d unavailable: detached processes may be missed", root)
+        return []
 
     def set_enforce(self, enabled: bool) -> None:
         """Refuse deny-listed opens/execs in the kernel and SIGSTOP the process, before the call returns."""
@@ -604,6 +671,12 @@ class EbpfCollector:
         if kind == "ready":
             self.helper_pid = int(ev.get("pid") or 0) or None
             self._ready.set()
+        elif kind == "members":
+            self._members_reply = (int(ev.get("root", 0)), [int(p) for p in ev.get("pids", [])])
+            self._members_ready.set()
+        elif kind == "persist":
+            self.pinned = int(ev.get("pinned", 0))
+            log.info("kernel probes pinned: %d (removed %d earlier pins)", self.pinned, int(ev.get("removed", 0)))
         elif kind == "stats":
             self._stats = {k: int(v) for k, v in ev.items() if k != "type"}
         elif kind == "loss":

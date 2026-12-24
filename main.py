@@ -16,6 +16,7 @@ quarantined (or --verify found tampering), 2 usage or setup error.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import getpass
 import logging
 import os
@@ -136,12 +137,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "trip (default: freeze and audit it, since a lost event may have been the one that mattered) or warn",
     )
     p.add_argument(
+        "--ebpf-deny-net",
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="With --ebpf: a destination guarded agents may not connect or send to (address or CIDR). Reported "
+        "always, refused with --ebpf-enforce (repeatable)",
+    )
+    p.add_argument(
+        "--ebpf-allow-net",
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="With --ebpf: allow this destination and treat every other one as denied (loopback and unix sockets "
+        "stay allowed; include your DNS resolver). Refused with --ebpf-enforce (repeatable)",
+    )
+    p.add_argument(
+        "--ebpf-persist",
+        action="store_true",
+        help="With --ebpf: keep the probes, process tracking and deny rules in the kernel after CASSANDRA exits or "
+        "is killed (needs the helper running as root)",
+    )
+    p.add_argument(
+        "--ebpf-release",
+        action="store_true",
+        help="Remove the probes left behind by --ebpf-persist, then exit",
+    )
+    p.add_argument(
         "--ebpf-deny",
         action="append",
         default=[],
         metavar="[open|exec|both:]PATH",
-        help="With --ebpf: add a resolved-path prefix to the kernel deny list (end directories with '/'; "
-        "default kind: open). Reported always, refused with --ebpf-enforce (repeatable)",
+        help="With --ebpf: add a resolved-path prefix to the kernel deny list (end directories with '/'; kind "
+        "open, exec, write or both; default open). open and write rules also refuse delete, rename, link and "
+        "truncate. Reported always, refused with --ebpf-enforce (repeatable)",
     )
     p.add_argument(
         "--tls-lib",
@@ -424,6 +453,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--ebpf-node needs the built-in eBPF helper (it is not available with --source tetragon/falco: they see the whole node already)")
     if args.ebpf_rate is not None and not 0 <= args.ebpf_rate <= 100_000_000:
         p.error("--ebpf-rate must be between 0 and 100000000")
+    if (args.ebpf_deny_net or args.ebpf_allow_net or args.ebpf_persist) and (not args.ebpf or args.source != "ebpf"):
+        p.error("--ebpf-deny-net, --ebpf-allow-net and --ebpf-persist need --ebpf (the built-in helper)")
+    for cidr in [*args.ebpf_deny_net, *args.ebpf_allow_net]:
+        try:
+            ipaddress.ip_network(cidr, strict=False)
+        except ValueError:
+            p.error(f"not an address or CIDR: {cidr!r}")
     if args.snapshot_interval < 0:
         p.error("--snapshot-interval must be >= 0")
     args.match_cmd = args.match_cmd or _env_list("CASSANDRA_MATCH_CMD", "\n")
@@ -794,6 +830,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cassandra: invalid configuration: {exc}", file=sys.stderr)
         return 2
 
+    if args.ebpf_release:
+        return release_pins(args)
+
     # Launching the held agent forks, so it must happen before any other thread (exporter, helper) exists.
     held = None
     if args.hold:
@@ -850,6 +889,8 @@ def main(argv: list[str] | None = None) -> int:
                 collector.attach_tls(lib)
             for kind, path in kernel_deny_list(args):
                 collector.deny(path, kind)
+            configure_network(args, collector)
+            collector.protect(os.getpid())
             if args.ebpf_enforce:
                 collector.set_enforce(True)
             if args.ebpf_rate is not None:
@@ -868,6 +909,29 @@ def main(argv: list[str] | None = None) -> int:
         exporter.close()
 
 
+def configure_network(args, collector) -> None:
+    for cidr in args.ebpf_deny_net:
+        collector.net_rule("deny", cidr)
+    for cidr in args.ebpf_allow_net:
+        collector.net_rule("allow", cidr)
+    if args.ebpf_allow_net:
+        collector.net_default("deny")
+
+
+def release_pins(args) -> int:
+    collector = make_collector("ebpf", None, None, args.ebpf_loader)
+    try:
+        collector.start()
+        collector.persist(False)
+    except EbpfError as exc:
+        print(f"cassandra: cannot release the pinned probes: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        collector.stop()
+    print("cassandra: pinned probes removed")
+    return 0
+
+
 DEFAULT_DENY = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/sudoers.d/")
 HOME_DENY = (".ssh/", ".aws/", ".gnupg/", ".config/gcloud/", ".azure/", ".kube/config", ".docker/config.json",
              ".netrc", ".git-credentials")
@@ -884,7 +948,7 @@ def kernel_deny_list(args) -> list[tuple[str, str]]:
         out += [("open", os.path.join(h, rel)) for h in sorted(homes) if h.startswith("/") for rel in HOME_DENY]
     for spec in args.ebpf_deny:
         kind, sep, path = spec.partition(":")
-        if not sep or kind not in ("open", "exec", "both"):
+        if not sep or kind not in ("open", "exec", "write", "both"):
             kind, path = "open", spec
         out.append((kind, path))
     return out
@@ -1155,6 +1219,10 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             collector.track(pid)
         for pid, path in args.cgroups.items():
             collector.track_cgroup(pid, path)
+        if args.source == "ebpf":
+            core.members = getattr(collector, "members", None)
+            if args.ebpf_persist:  # last, so a previous run's pins cover the agents until this run does
+                collector.persist(True)
     kernel = {"collector": collector, "kernel_optional": args.ebpf_optional, "inbox": inbox}
 
     held = args.held

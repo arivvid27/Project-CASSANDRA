@@ -72,6 +72,7 @@ enum cass_ctl {
 	CTL_HARD, /* the hard layer is attached: the tracepoint open/connect probes stand down */
 	CTL_RATE, /* bulk events per second each agent may emit (0: unlimited); see cassandra_loss.h */
 	CTL_NODE, /* node-wide mode: events/s allowed for processes that are not guarded agents (0: off); see docs */
+	CTL_NET_DEFAULT, /* hard layer: 1 refuses every address that no allow rule covers (loopback excepted) */
 	CTL_MAX,
 };
 
@@ -95,6 +96,28 @@ struct cass_cfg {
 	u64 pidns_ino;
 	u32 self_pid; /* the loader itself, never reported */
 	u32 fork_child_off; /* offset of child_pid in the sched_process_fork record on this kernel */
+};
+
+/* Network rules (net_rules trie) and filesystem rules (fs_rules, deny_paths). */
+#define NET_DENY 1
+#define NET_ALLOW 2
+#define RULE_OPEN 1 /* no open, and no delete, rename, link or other change */
+#define RULE_EXEC 2
+#define RULE_WRITE 4 /* reading stays allowed; no write, delete, rename, link or other change */
+#define RULE_CHANGES (RULE_OPEN | RULE_WRITE)
+
+#define CASS_NAME_LEN 64
+/* One directory entry named by (parent directory, name): it need not exist yet, and survives being replaced. */
+struct cass_fs_key {
+	u64 ino; /* of the parent directory */
+	u32 dev; /* of the parent directory, as the kernel encodes it (major << 20 | minor) */
+	u32 pad;
+	char name[CASS_NAME_LEN];
+};
+
+struct cass_net_key {
+	u32 prefixlen;
+	u8 addr[16]; /* IPv4 as ::ffff:a.b.c.d */
 };
 
 #define CASS_PATH_LEN 256

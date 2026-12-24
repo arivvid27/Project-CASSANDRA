@@ -14,6 +14,11 @@
  *   security_file_open       every open of a file: open*, io_uring, compat, and execve's own open
  *                            of the binary (so also every program execution, by its resolved path)
  *   security_socket_connect  every connect, with the kernel's own copy of the address
+ *   security_socket_sendmsg  datagrams (and TCP fast open) that name their destination without connecting
+ *   security_path_*          delete, rename, link, truncate and chmod/chown of protected entries
+ *   security_task_kill,      signals and ptrace aimed at the supervisor or the loader
+ *   security_ptrace_access_check
+ *   sched_process_fork/exit  which processes belong to which agent, however they detach
  *   commit_creds             every credential change, however it was reached (setuid*, exploits)
  *
  * Paths come from bpf_d_path() on the struct file, so they are the resolved, absolute path in the
@@ -40,6 +45,8 @@
 #define AF_INET 2
 #define AF_INET6 10
 #define EACCES 13
+#define EPERM 1
+#define MSG_FASTOPEN 0x20000000
 #define SIGSTOP 19
 #define O_ACCMODE 3
 #define O_CREAT 0100
@@ -135,6 +142,37 @@ struct {
 	__type(value, u64);
 } stopped SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 1024);
+	__type(key, struct cass_fs_key);
+	__type(value, u32); /* RULE_* bits */
+} fs_rules SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cass_fs_key);
+} fs_scratch SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 4096);
+	__type(key, struct cass_net_key);
+	__type(value, u32); /* NET_DENY or NET_ALLOW; the longest matching prefix wins */
+} net_rules SEC(".maps");
+
+/* Processes no guarded agent may signal or trace: the supervisor and the loader. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16);
+	__type(key, u32);
+	__type(value, u32);
+} protected SEC(".maps");
+
 /* Last time each agent opened each file (by inode) in each access class: a loop re-opening one file is one
  * event per second, not thousands. The count of the rest is in STAT_COALESCED. Shared with the other object so
  * that the loader can size and share it like the other maps. */
@@ -168,17 +206,36 @@ static __always_inline u32 ctl_get(u32 which)
 	return v ? *v : 0;
 }
 
+/*
+ * The thread group id of `task` as the loader's PID namespace numbers it, or 0 if the task is not
+ * visible there. Walks the task's own pid levels, so it also answers for a process that moved into a
+ * nested PID namespace (bpf_get_ns_current_pid_tgid() only answers for the same one).
+ */
+static __always_inline u32 ns_tgid(struct task_struct *task)
+{
+	struct pid *p = BPF_CORE_READ(task, group_leader, thread_pid);
+	if (!p)
+		return 0;
+	u32 level = BPF_CORE_READ(p, level);
+	unsigned long base = (unsigned long)p + bpf_core_field_offset(struct pid, numbers);
+	for (u32 i = 0; i <= level && i < 8; i++) {
+		struct upid *u = (struct upid *)(base + i * bpf_core_type_size(struct upid));
+		if (BPF_CORE_READ(u, ns, ns.inum) == (u32)cfg.pidns_ino)
+			return BPF_CORE_READ(u, nr);
+	}
+	return 0;
+}
+
 /* Same contract as resolve() in cassandra.bpf.c: is this a guarded process, and which agent? */
 static __always_inline int resolve(u32 *tgid, u32 *tid, u32 *root)
 {
-	struct bpf_pidns_info ns = {};
-	u32 global = bpf_get_current_pid_tgid() >> 32;
-	if (bpf_get_ns_current_pid_tgid(cfg.pidns_dev, cfg.pidns_ino, &ns, sizeof(ns)))
+	u64 id = bpf_get_current_pid_tgid();
+	u32 global = id >> 32;
+	u32 ns = ns_tgid((struct task_struct *)bpf_get_current_task());
+	if (!ns || ns == cfg.self_pid)
 		return 0;
-	if (ns.tgid == cfg.self_pid)
-		return 0;
-	*tgid = ns.tgid;
-	*tid = ns.pid;
+	*tgid = ns;
+	*tid = (u32)id;
 	u32 *r = bpf_map_lookup_elem(&tracked, tgid);
 	if (r) {
 		*root = *r;
@@ -309,8 +366,8 @@ int BPF_PROG(hard_file_open, struct file *file, int ret)
 	/* execve opens the binary through this same function, flagged __FMODE_EXEC: an exec is judged
 	 * by the exec rule, a plain open by the open rule, and the path is the one the kernel will run. */
 	int is_exec = (flags & FMODE_EXEC_FLAG) != 0;
-	u32 hit = is_exec ? (rule & 2) : (rule & 1);
 	int write = !is_exec && ((flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC | O_APPEND)));
+	u32 hit = is_exec ? (rule & RULE_EXEC) : (rule & (write ? RULE_CHANGES : RULE_OPEN));
 	if (is_exec && !hit)
 		return 0; /* execs are reported with their argv by the tracepoint probe */
 	if (!is_exec && !write && !hit && benign_path(k->path)) {
@@ -347,36 +404,252 @@ int BPF_PROG(hard_file_open, struct file *file, int ret)
 	return err;
 }
 
-/* ---- security_socket_connect: the kernel's own copy of the address ------------------------- */
+/* ---- the network: the kernel's own copy of the address ------------------------------------- */
+
+/*
+ * Is this destination refused? `addr` is 16 bytes, IPv4 mapped into IPv6. Loopback and the
+ * unspecified address (which connects to loopback) are only refused by an explicit deny rule.
+ */
+static __always_inline u32 net_refused(const u8 *addr)
+{
+	struct cass_net_key k = { .prefixlen = 128 };
+	__builtin_memcpy(k.addr, addr, 16);
+	u32 *rule = bpf_map_lookup_elem(&net_rules, &k);
+	if (rule)
+		return *rule == NET_DENY;
+	if (!ctl_get(CTL_NET_DEFAULT))
+		return 0;
+	u64 hi = *(const u64 *)addr, lo = *(const u64 *)(addr + 8);
+	if (!hi && (lo == 0 || lo == bpf_cpu_to_be64(1))) /* :: and ::1 */
+		return 0;
+	if (!hi && (bpf_be64_to_cpu(lo) >> 32) == 0xffff) {
+		u32 v4 = (u32)bpf_be64_to_cpu(lo);
+		if ((v4 >> 24) == 127 || v4 == 0)
+			return 0;
+	}
+	return 1;
+}
+
+/* Report one destination and refuse it if a rule says so. `fallback` is the socket's family, for AF_UNSPEC. */
+static __always_inline int judge_addr(struct sockaddr *address, u16 fallback, u16 type)
+{
+	u32 pid, tid, root;
+	if (!resolve(&pid, &tid, &root))
+		return 0;
+	u16 family = BPF_CORE_READ(address, sa_family);
+	if (!family)
+		family = fallback; /* a UDP send to an AF_UNSPEC address is treated as the socket's family */
+	if (family != AF_INET && family != AF_INET6 && !(family == AF_UNIX && type == EV_CONNECT))
+		return 0;
+
+	u8 addr[16] __attribute__((aligned(8))) = {};
+	u16 port = 0;
+	if (family == AF_INET) {
+		struct sockaddr_in *in = (struct sockaddr_in *)address;
+		port = bpf_ntohs(BPF_CORE_READ(in, sin_port));
+		addr[10] = addr[11] = 0xff;
+		bpf_probe_read_kernel(addr + 12, 4, &in->sin_addr);
+	} else if (family == AF_INET6) {
+		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)address;
+		port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
+		bpf_probe_read_kernel(addr, 16, &in6->sin6_addr);
+	}
+	u32 hit = family != AF_UNIX && net_refused(addr);
+	if (type == EV_SENDTO && !hit)
+		return 0; /* the tracepoint probe already reports every sendto() */
+	int denied = hit && ctl_get(CTL_ENFORCE);
+	int err = enforce(pid, hit); /* before the event: a full ring buffer never lets a call through */
+
+	struct cass_event *e = begin(type, pid, tid, root, denied ? HF_DENIED : 0, CLS_CRITICAL);
+	if (!e)
+		return err;
+	e->h.family = family;
+	e->h.port = port;
+	e->h.a0 = -1;
+	if (family == AF_INET)
+		__builtin_memcpy(e->h.addr, addr + 12, 4);
+	else if (family == AF_INET6)
+		__builtin_memcpy(e->h.addr, addr, 16);
+	else
+		bpf_probe_read_kernel_str(e->s1, sizeof(e->s1), ((struct sockaddr_un *)address)->sun_path);
+	finish(e);
+	return err;
+}
 
 SEC("fmod_ret/security_socket_connect")
 int BPF_PROG(hard_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen, int ret)
 {
 	if (ret)
 		return ret;
+	return judge_addr(address, 0, EV_CONNECT);
+}
+
+SEC("fmod_ret/security_socket_sendmsg")
+int BPF_PROG(hard_socket_sendmsg, struct socket *sock, struct msghdr *msg, int size, int ret)
+{
+	if (ret)
+		return ret;
+	struct sockaddr *to = BPF_CORE_READ(msg, msg_name);
+	if (!to)
+		return 0; /* a connected socket: judged when it connected */
+	return judge_addr(to, BPF_CORE_READ(sock, sk, __sk_common.skc_family), EV_SENDTO);
+}
+
+/* ---- delete, rename, link, truncate, mode and owner of protected entries ------------------- */
+
+/*
+ * Is `dentry`, or any directory above it, named by a rule with one of `mask`'s bits? Matching by
+ * (parent inode, name) means the route taken to the file (relative path, symlink, bind mount) is
+ * irrelevant, and needs no path string, which bpf_d_path() cannot build in these hooks.
+ */
+static __always_inline u32 fs_hit(struct dentry *dentry, u32 mask)
+{
+	u32 zero = 0;
+	struct cass_fs_key *k = bpf_map_lookup_elem(&fs_scratch, &zero);
+	if (!k)
+		return 0;
+	for (int i = 0; i < 32; i++) {
+		struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
+		if (!parent || parent == dentry)
+			return 0;
+		struct inode *dir = BPF_CORE_READ(parent, d_inode);
+		__builtin_memset(k, 0, sizeof(*k));
+		k->ino = BPF_CORE_READ(dir, i_ino);
+		k->dev = BPF_CORE_READ(dir, i_sb, s_dev);
+		bpf_probe_read_kernel_str(k->name, sizeof(k->name), BPF_CORE_READ(dentry, d_name.name));
+		u32 *rule = bpf_map_lookup_elem(&fs_rules, k);
+		if (rule && (*rule & mask))
+			return 1;
+		dentry = parent;
+	}
+	return 0;
+}
+
+/* `op` is the event the refusal is reported as; `dentry` the entry that was about to change. */
+static __always_inline int judge_change(struct dentry *dentry, u16 op)
+{
+	u32 pid, tid, root;
+	if (!resolve(&pid, &tid, &root) || !fs_hit(dentry, RULE_CHANGES))
+		return 0;
+	int denied = ctl_get(CTL_ENFORCE);
+	int err = enforce(pid, 1);
+	struct cass_event *e = begin(op, pid, tid, root, denied ? HF_DENIED : 0, CLS_CRITICAL);
+	if (!e)
+		return err;
+	/* Only the name: the tracepoint probes report the path the agent asked for. */
+	bpf_probe_read_kernel_str(e->s1, sizeof(e->s1), BPF_CORE_READ(dentry, d_name.name));
+	finish(e);
+	return err;
+}
+
+SEC("fmod_ret/security_path_unlink")
+int BPF_PROG(hard_path_unlink, const struct path *dir, struct dentry *dentry, int ret)
+{
+	return ret ? ret : judge_change(dentry, EV_UNLINK);
+}
+
+SEC("fmod_ret/security_path_rmdir")
+int BPF_PROG(hard_path_rmdir, const struct path *dir, struct dentry *dentry, int ret)
+{
+	return ret ? ret : judge_change(dentry, EV_UNLINK);
+}
+
+SEC("fmod_ret/security_path_rename")
+int BPF_PROG(hard_path_rename, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir,
+	     struct dentry *new_dentry, unsigned int flags, int ret)
+{
+	if (ret)
+		return ret;
+	int err = judge_change(old_dentry, EV_RENAME);
+	return err ? err : judge_change(new_dentry, EV_RENAME); /* replacing a protected file is a change too */
+}
+
+SEC("fmod_ret/security_path_link")
+int BPF_PROG(hard_path_link, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry, int ret)
+{
+	return ret ? ret : judge_change(old_dentry, EV_LINK); /* a second name would step around a path rule */
+}
+
+SEC("fmod_ret/security_path_truncate")
+int BPF_PROG(hard_path_truncate, const struct path *path, int ret)
+{
+	return ret ? ret : judge_change(BPF_CORE_READ(path, dentry), EV_TRUNCATE);
+}
+
+SEC("fmod_ret/security_path_chmod")
+int BPF_PROG(hard_path_chmod, const struct path *path, unsigned short mode, int ret)
+{
+	return ret ? ret : judge_change(BPF_CORE_READ(path, dentry), EV_CHMOD);
+}
+
+SEC("fmod_ret/security_path_chown")
+int BPF_PROG(hard_path_chown, const struct path *path, unsigned long long uid, unsigned long long gid, int ret)
+{
+	return ret ? ret : judge_change(BPF_CORE_READ(path, dentry), EV_CHOWN);
+}
+
+/* ---- the guard itself ---------------------------------------------------------------------- */
+
+static __always_inline int judge_guard(struct task_struct *target, u16 op, int sig)
+{
 	u32 pid, tid, root;
 	if (!resolve(&pid, &tid, &root))
 		return 0;
-	u16 family = BPF_CORE_READ(address, sa_family);
-	if (family != AF_INET && family != AF_INET6 && family != AF_UNIX)
+	u32 victim = ns_tgid(target);
+	if (!victim || !bpf_map_lookup_elem(&protected, &victim))
 		return 0;
-	struct cass_event *e = begin(EV_CONNECT, pid, tid, root, 0, CLS_CRITICAL);
-	if (!e)
-		return 0;
-	e->h.family = family;
-	if (family == AF_INET) {
-		struct sockaddr_in *in = (struct sockaddr_in *)address;
-		e->h.port = bpf_ntohs(BPF_CORE_READ(in, sin_port));
-		bpf_probe_read_kernel(e->h.addr, 4, &in->sin_addr);
-	} else if (family == AF_INET6) {
-		struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)address;
-		e->h.port = bpf_ntohs(BPF_CORE_READ(in6, sin6_port));
-		bpf_probe_read_kernel(e->h.addr, 16, &in6->sin6_addr);
-	} else {
-		struct sockaddr_un *un = (struct sockaddr_un *)address;
-		bpf_probe_read_kernel_str(e->s1, sizeof(e->s1), un->sun_path);
+	int denied = ctl_get(CTL_ENFORCE);
+	int err = enforce(pid, 1) ? -EPERM : 0;
+	struct cass_event *e = begin(op, pid, tid, root, denied ? HF_DENIED : 0, CLS_CRITICAL);
+	if (e) {
+		e->h.a0 = sig;
+		e->h.a1 = victim;
+		finish(e);
 	}
-	finish(e);
+	return err;
+}
+
+SEC("fmod_ret/security_task_kill")
+int BPF_PROG(hard_task_kill, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred, int ret)
+{
+	if (ret || !sig)
+		return ret; /* signal 0 only asks whether the process exists */
+	return judge_guard(p, EV_KILL, sig);
+}
+
+SEC("fmod_ret/security_ptrace_access_check")
+int BPF_PROG(hard_ptrace_access, struct task_struct *child, unsigned int mode, int ret)
+{
+	if (ret || !(mode & 2 /* PTRACE_MODE_ATTACH */))
+		return ret;
+	return judge_guard(child, EV_PTRACE, 0);
+}
+
+/* ---- the process family: every child is the agent's, wherever it reparents to -------------- */
+
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(hard_fork, struct task_struct *parent, struct task_struct *child)
+{
+	u32 pid, tid, root;
+	if (BPF_CORE_READ(child, pid) != BPF_CORE_READ(child, tgid))
+		return 0; /* a new thread */
+	if (!resolve(&pid, &tid, &root))
+		return 0;
+	/* child is a BTF pointer of this program type; ns_tgid() reads it like any other */
+	u32 ns = ns_tgid(child);
+	if (ns)
+		bpf_map_update_elem(&tracked, &ns, &root, BPF_ANY);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(hard_exit, struct task_struct *task)
+{
+	if (BPF_CORE_READ(task, signal, live.counter))
+		return 0; /* other threads remain */
+	u32 ns = ns_tgid(task);
+	if (ns) /* a recycled pid must never be taken for a member */
+		bpf_map_delete_elem(&tracked, &ns);
 	return 0;
 }
 

@@ -44,8 +44,8 @@ SIGNATURE = "MANIFEST.sig"
 DEFAULT_MAX_MIRROR_BYTES = 1 << 30
 
 
-def capture_process_snapshot(pid: int) -> dict:
-    """Record threads, sockets, open files and the process tree under ``pid``."""
+def capture_process_snapshot(pid: int, extra: list[psutil.Process] = ()) -> dict:
+    """Record threads, sockets, open files and the process tree under ``pid`` (plus ``extra``, detached from it)."""
 
     def describe(proc: psutil.Process) -> dict:
         info: dict = {"pid": proc.pid}
@@ -89,6 +89,7 @@ def capture_process_snapshot(pid: int) -> dict:
             "processes": [],
             "error": "process no longer exists",
         }
+    procs += [p for p in extra if p.pid not in {q.pid for q in procs}]
     return {
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "root_pid": pid,

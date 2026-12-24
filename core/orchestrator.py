@@ -353,7 +353,8 @@ class SwarmOrchestrator:
             snapshot = {"root_pid": pid, "processes": [], "error": "agent process no longer exists"}
         else:
             try:
-                snapshot = capture_process_snapshot(pid)
+                detached = self.core.family(pid) if getattr(self.core, "members", None) else []
+                snapshot = capture_process_snapshot(pid, detached) if detached else capture_process_snapshot(pid)
             except Exception as exc:  # noqa: BLE001
                 snapshot = {"root_pid": pid, "processes": [], "error": repr(exc)}
         if not identity_lost and not failure:

@@ -15,7 +15,7 @@ import os
 import signal
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 import psutil
 
@@ -121,6 +121,9 @@ class CassandraCore:
         self.threshold = threshold
         self._scorer = scorer
         self._score_lock = threading.Lock()
+        # pid -> every process the kernel attributes to that agent (set when the eBPF helper is running).
+        # A child that detaches (setsid, double fork) leaves the psutil tree but not this list.
+        self.members: Callable[[int], Iterable[int]] | None = None
 
     @property
     def scorer_name(self) -> str:
@@ -160,6 +163,42 @@ class CassandraCore:
             score, logits = self._scorer.score(telemetry, intent)
         return RiskAssessment(score=score, logits=list(logits), flagged=score > self.threshold)
 
+    def family(self, pid: int) -> list[psutil.Process]:
+        """Processes the kernel attributes to agent ``pid``, other than the agent itself."""
+        if self.members is None:
+            return []
+        found: list[psutil.Process] = []
+        for member in self.members(pid):
+            if member in (pid, 1, os.getpid()):
+                continue
+            try:
+                found.append(psutil.Process(member))
+            except psutil.NoSuchProcess:
+                continue
+        return found
+
+    def _tree(self, pid: int, root: psutil.Process | None) -> list[psutil.Process]:
+        """The agent, its descendants, and any detached process the kernel still knows is its own."""
+        tree: dict[int, psutil.Process] = {}
+        if root is not None:
+            tree[root.pid] = root
+            try:
+                tree.update((p.pid, p) for p in root.children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+        for proc in self.family(pid):
+            tree.setdefault(proc.pid, proc)
+        return list(tree.values())
+
+    def _root_or_orphans(self, pid: int, create_time: float | None) -> psutil.Process | None:
+        """The checked root process, or None if it exited but processes it detached are still alive."""
+        try:
+            return _checked_root(pid, create_time)
+        except psutil.NoSuchProcess:
+            if not self.family(pid):
+                raise
+            return None
+
     def freeze(self, pid: int, create_time: float | None = None) -> list[int]:
         """SIGSTOP the agent and all descendants. Returns the PIDs stopped.
 
@@ -170,23 +209,24 @@ class CassandraCore:
         """
         if pid == os.getpid():
             raise ValueError("Refusing to freeze the CASSANDRA process itself")
-        root = _checked_root(pid, create_time)
+        root = self._root_or_orphans(pid, create_time)
         stopped: list[int] = []
         failed: list[int] = []
         seen: set[int] = set()
-        targets = [root]
+        targets = [root] if root is not None else []
+        if root is not None:
+            done, bad = self._signal(targets, signal.SIGSTOP)  # before anything slower
+            stopped += done
+            failed += bad
+            seen.add(root.pid)
         for _ in range(MAX_FREEZE_PASSES):
-            fresh = [p for p in targets if p.pid not in seen]
+            fresh = [p for p in self._tree(pid, root) if p.pid not in seen]
             if not fresh:
                 break
             seen.update(p.pid for p in fresh)
             done, bad = self._signal(fresh, signal.SIGSTOP)
             stopped += done
             failed += bad
-            try:
-                targets = root.children(recursive=True)
-            except psutil.NoSuchProcess:
-                break
         else:
             raise ContainmentError(f"process tree under {pid} kept changing; freeze incomplete")
         if failed:
@@ -196,8 +236,8 @@ class CassandraCore:
     def resume(self, pid: int, create_time: float | None = None) -> list[int]:
         """SIGCONT the agent and all descendants (false-alarm path)."""
         try:
-            parent = _checked_root(pid, create_time)
-            targets = [parent, *parent.children(recursive=True)]
+            root = self._root_or_orphans(pid, create_time)
+            targets = self._tree(pid, root)
         except psutil.NoSuchProcess:
             return []
         done, _ = self._signal(targets, signal.SIGCONT)
@@ -211,7 +251,7 @@ class CassandraCore:
         if pid == os.getpid():
             raise ValueError("Refusing to terminate the CASSANDRA process itself")
         try:
-            root = _checked_root(pid, create_time)
+            root = self._root_or_orphans(pid, create_time)
         except psutil.NoSuchProcess:
             return []
         killed: list[int] = []
@@ -219,11 +259,7 @@ class CassandraCore:
         seen: set[int] = set()
         for _ in range(MAX_FREEZE_PASSES):
             # Enumerate before killing: once the root dies its children reparent away.
-            try:
-                tree = [root, *root.children(recursive=True)]
-            except psutil.NoSuchProcess:
-                break
-            fresh = [p for p in tree if p.pid not in seen]
+            fresh = [p for p in self._tree(pid, root) if p.pid not in seen]
             if not fresh:
                 break
             seen.update(p.pid for p in fresh)

@@ -26,10 +26,15 @@ typedef struct { u64 val; } kernel_cap_t;
 struct qstr {
 	u32 hash;
 	u32 len;
+	const unsigned char *name;
 };
+
+struct inode;
 
 struct dentry {
 	struct qstr d_name;
+	struct dentry *d_parent;
+	struct inode *d_inode;
 };
 
 struct path {
@@ -53,7 +58,56 @@ struct file {
 	unsigned int f_mode;
 };
 
-struct socket;
+struct sock_common {
+	unsigned short skc_family;
+};
+
+struct sock {
+	struct sock_common __sk_common;
+};
+
+struct socket {
+	struct sock *sk;
+};
+
+struct msghdr {
+	void *msg_name;
+	int msg_namelen;
+};
+
+struct ns_common {
+	unsigned int inum;
+};
+
+struct pid_namespace {
+	struct ns_common ns;
+};
+
+struct upid {
+	int nr;
+	struct pid_namespace *ns;
+};
+
+struct pid {
+	unsigned int level;
+	struct upid numbers[1];
+};
+
+typedef struct { int counter; } atomic_t;
+
+struct signal_struct {
+	atomic_t live;
+};
+
+struct task_struct {
+	int pid;
+	int tgid;
+	struct pid *thread_pid;
+	struct task_struct *group_leader;
+	struct signal_struct *signal;
+};
+
+struct kernel_siginfo;
 
 struct sockaddr {
 	unsigned short sa_family;

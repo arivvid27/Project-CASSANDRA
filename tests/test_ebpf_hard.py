@@ -94,7 +94,7 @@ def test_deny_rejects_paths_that_could_inject_commands(path):
 
 def test_deny_rejects_unknown_kind():
     with pytest.raises(EbpfError):
-        _collector().deny("/etc/x", "write")
+        _collector().deny("/etc/x", "delete")
 
 
 # -- CLI -------------------------------------------------------------------------------------
