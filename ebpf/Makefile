@@ -17,7 +17,7 @@ $(BUILD)/cassandra-hard.bpf.o: cassandra-hard.bpf.c cassandra_event.h cassandra_
 	clang $(BPFFLAGS) -c $< -o $@
 
 $(BUILD)/cassandra-ebpf: cassandra-ebpf.c cassandra_event.h | $(BUILD)
-	gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -o $@ $< -lbpf -lelf -lz
+	gcc -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=2 -fstack-protector-strong -o $@ $< -pthread -lbpf -lelf -lz
 
 clean:
 	rm -rf $(BUILD)

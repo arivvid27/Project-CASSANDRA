@@ -202,7 +202,7 @@ class Helper:
     def close(self):
         if self.proc.poll() is None:
             self.proc.stdin.close()
-            self.proc.wait(timeout=90)
+            self.proc.wait(timeout=60)
 
 
 @pytest.fixture
@@ -226,20 +226,28 @@ def _agent(script, helper, *commands, argv=()):
 def _finish(child):
     """Output and exit status; "stopped" if the kernel froze it. A denial stops the process before it can
     print anything, so it is resumed once to show how the call failed."""
-    stopped = False
+    def tree():
+        try:
+            return [child.pid, *[p.pid for p in psutil.Process(child.pid).children(recursive=True)]]
+        except psutil.NoSuchProcess:
+            return [child.pid]
 
-    def settled():
-        return child.poll() is not None or _state(child.pid) == "T"
+    def frozen():
+        return [pid for pid in tree() if _state(pid) == "T"]
 
-    _wait(settled, 8)
-    if child.poll() is None and _state(child.pid) == "T":
-        stopped = True
-        os.kill(child.pid, signal.SIGCONT)
+    _wait(lambda: child.poll() is not None or frozen(), 8)
+    stopped = bool(frozen())
+    for pid in frozen():
+        os.kill(pid, signal.SIGCONT)
     try:
         out, _ = child.communicate(timeout=5)
     except subprocess.TimeoutExpired:
-        child.kill()
-        out, _ = child.communicate()
+        for pid in tree():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        out, _ = child.communicate(timeout=10)
     return out, "stopped" if stopped else child.returncode
 
 

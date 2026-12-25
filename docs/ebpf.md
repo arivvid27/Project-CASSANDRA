@@ -34,7 +34,11 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 | `--no-hard` (helper flag) | Do not load the hard layer; keep only the tracepoint probes. Pass it through `--ebpf-loader`. |
 | `--ebpf-loader COMMAND` | Run the helper this way (default: `sudo -n ebpf/build/cassandra-ebpf`, or no `sudo` as root). |
 | `--ebpf-enforce` | Hard layer: refuse deny-listed files/programs in the kernel and stop the process. |
-| `--ebpf-deny [open\|exec\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). |
+| `--ebpf-deny [open\|exec\|write\|both:]PATH` | Add a resolved-path prefix to the kernel deny list (repeatable). `open` refuses every open, delete, rename and the like; `write` refuses only changes, so the agent can still read the file. |
+| `--ebpf-deny-net CIDR` | Refuse connecting or sending to this address range (repeatable). See [Network and the guard itself](#network-rules-and-protecting-the-guard). |
+| `--ebpf-allow-net CIDR` | Allow only these ranges (repeatable); everything else except loopback is refused. Include your DNS resolver. |
+| `--ebpf-persist` | Pin the probes under `/sys/fs/bpf/cassandra` so the kernel keeps enforcing if CASSANDRA stops or dies. Needs the built-in helper and root (or a pre-created pin directory). |
+| `--ebpf-release` | Remove the pinned probes and exit. Run it as root when you retire a guard. |
 | `--ebpf-rate N` | Bulk events one agent may emit per second before the kernel counts and drops the rest (default 20000, 0 = unlimited). See [Many agents, loss and fairness](#many-agents-loss-and-fairness). |
 | `--ebpf-node [N]` | Node-wide mode: also report security-relevant events of processes that are not guarded agents (default 5000 a second). See [Node-wide mode](#node-wide-mode). |
 | `--ebpf-loss-threshold N` | With `trip`: freeze an agent once N of its events were lost within 10 seconds (default 1). Raise it where the guard can be overloaded by design, such as a training cluster. |
@@ -171,6 +175,9 @@ route to the operation goes through them:
 |---|---|---|
 | `security_file_open` | every open: `open`, `openat`, `openat2`, io_uring, compat, and the open `execve` does of the binary | swap the path after the probe read it; hide behind a symlink, relative path or mount; use io_uring |
 | `security_socket_connect` | every `connect`, from the kernel's **own copy** of the address | change the address in user memory after it was read |
+| `security_socket_sendmsg` | every `sendto`, `sendmsg`, `sendmmsg`, and TCP fast open, which has no `connect` | send to a refused address on a socket that was never connected |
+| `security_path_unlink`, `_rmdir`, `_rename`, `_link`, `_truncate`, `_chmod`, `_chown` | deleting, renaming over, linking, truncating or changing a protected file or anything under a protected directory | remove or replace a file it was not allowed to touch |
+| `security_task_kill`, `security_ptrace_access_check` | signals and ptrace aimed at the guard | stop, kill or inspect the helper from the agent |
 | `commit_creds` | every credential change, however reached (`setuid*`, exploits) | gain root or `CAP_SYS_ADMIN` without a report |
 
 Paths come from `bpf_d_path()` on the `struct file`: the resolved absolute path in the agent's mount
@@ -200,12 +207,43 @@ tracepoint probes exactly as before. `ready` reports how many hard probes attach
 `--ebpf-enforce` has nothing to enforce with and the helper says so. `--no-hard` skips it. It is built from a
 small hand-written `ebpf/vmlinux_min.h` (CO-RE relocations by name), so building needs no `bpftool`.
 
-What it does **not** do: it is not a sandbox. It does not stop a process that is root in the same namespace
-from detaching the programs; reading a file the agent already holds open, or a process outside the tracked
+### Network rules and protecting the guard
+
+`--ebpf-deny-net 203.0.113.0/24` refuses any `connect` or send to that range with `EACCES` and stops the
+process, exactly like a denied file. `--ebpf-allow-net 10.0.0.0/8` flips the default: everything outside the
+allowed ranges is refused, loopback and the unspecified address excepted. IPv4 and IPv6 are matched in one
+longest-prefix table (IPv4 as `::ffff:a.b.c.d`). The address is read from the kernel's own copy, after
+`connect`, `sendto`, `sendmsg` and TCP fast open have all been resolved, so there is no route around it.
+An allowlist must include your DNS resolver, or name lookups are refused too. Hostnames are not
+accepted: resolve them yourself, since a name can change after the rule is written.
+
+The helper protects itself and the supervisor. A guarded agent that tries to signal or ptrace either one is
+refused and stopped, the same way as for a denied file.
+
+### Family tracking and persistence
+
+The kernel keeps the agent's whole process family, not only the tree the supervisor can see. Every fork of
+a tracked process is added by `sched_process_fork` and removed again at exit, so a process that calls
+`setsid`, double-forks or gets re-parented to `init` is still a member. At attach time the helper scans
+`/proc` and adds the children and grandchildren that already exist. When CASSANDRA freezes, resumes or
+terminates an agent it asks the helper for the member list (`members`) and acts on all of them, so a
+detached `sleep` or reverse shell is frozen with the agent. Processes in a nested PID namespace are matched
+by walking their namespace levels.
+
+With `--ebpf-persist` the helper pins every attached probe under `/sys/fs/bpf/cassandra`. Killing the helper
+or the supervisor then leaves the probes and the deny rules in the kernel, so enforcement continues until you
+run `cassandra --ebpf-release` or reboot. The systemd unit sets up the pin directory and passes the flag.
+Containers need a writable bpffs mounted at `/sys/fs/bpf`. Detaching many probes is slow on some kernels
+(about 14 seconds measured on WSL2), so stopping the helper takes that long.
+
+What it does **not** do: it is not a sandbox. A process that is root in the same namespace can still remove
+pinned probes or `kill -9` the helper unless the kill hook catches it (it only sees the guarded family); reading a file the agent already holds open, or a process outside the tracked
 tree, is not covered; the deny list matches the resolved path, so a **hard link** or a **copy** of a denied
 file under another name is a different path (the copy's contents were read through the denied path first,
 and that read is refused); the stop is delivered on return to user mode, so within a single syscall that
-makes several opens, the later ones are refused but not yet stopped. Tested on Linux 6.18 (WSL2) only;
+makes several opens, the later ones are refused but not yet stopped. Also not covered: renaming a
+*parent* directory of a protected path, raw and packet sockets, SCTP `connectx`, and processes that were
+already re-parented before the guard attached. Tested on Linux 6.18 (WSL2) only;
 BPF LSM is compiled into that kernel but this layer does not depend on it.
 
 ### Sensitive-path and noise rules
@@ -377,9 +415,9 @@ Redaction is pattern-based, so treat it as a courtesy, not a guarantee.
 ### Helper protocol
 
 stdin, one command per line: `add <pid>`, `del <pid>`, `cgroup <root-pid> <path>`, `payload on|off`,
-`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|both <path-prefix>`, `allow <path-prefix>`, `enforce on|off`, `rate <N>`, `node <N>`, `quit`.
+`uprobe <path>` (watch `SSL_read`/`SSL_write` in another library or binary), `deny open|exec|write|both <path-prefix>`, `allow <path-prefix>`, `net deny|allow <cidr>`, `net default deny|allow`, `members <root-pid>`, `protect <pid>`, `persist on|off`, `enforce on|off`, `rate <N>`, `node <N>`, `quit`.
 stdout, JSON lines: `{"type":"ready","probes":65,"hard":3}`, `{"type":"stats","emitted":N,"dropped":N,"filtered":N,"coalesced":N}`
-every second, `{"type":"loss","root":PID,"ringfull":N,"limited":N}` (cumulative, only for agents that have lost events), `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
+every second, `{"type":"members","root":PID,"pids":[...]}` and `{"type":"persist","pinned":N,"removed":N}` as replies, `{"type":"loss","root":PID,"ringfull":N,"limited":N}` (cumulative, only for agents that have lost events), `{"type":"warn"|"error","msg":...}`, and one `{"ev":"<name>",...}` per event with `ts`,
 `pid`, `tid`, `root`, `uid`, `cgroup`, `comm` plus, for the hard layer, `hard:true`, `denied:true` (refused and stopped) and `failed:<errno>` (an open that never reached the file), plus event fields (`file`/`argv`, `path`, `addr`/`port`...).
 Debug by hand: `sudo ebpf/build/cassandra-ebpf --pid $$` then run commands in another shell.
 
@@ -425,15 +463,16 @@ an interpreter still shows up as the exec and file events it causes.
 - **TOCTOU and path tricks (without the hard layer).** The tracepoint probes read user memory at entry; see [the hard layer](#the-hard-layer), which does not.
 - **Spoofing from inside.** An attacker with root in the same namespace can detach or starve the
   probes (the ring buffer drop counter and the `lost` state expose this), or exploit the kernel.
-  An agent running as the same user cannot touch the helper (it is root), but can make noise;
+  An agent running as the same user cannot touch the helper: the kill and ptrace hooks refuse it, and
+  with `--ebpf-persist` the probes outlive the helper. It can still make noise;
   ring-buffer overflow is counted, not silent.
 - **Processes outside the namespace.** Agents in a different PID namespace than the helper are
   invisible unless you run the helper in the host namespace and track them by cgroup.
 - **Truncation.** Long arguments and paths are cut (128 B per argument, 256 B per path).
-- **No blocking by the probes themselves.** They are detection. A fast agent can finish an action
-  before Laya scores it. To stop the riskiest calls *before* they run, start the agent with `--hold`
-  ([enforcement.md](enforcement.md)); otherwise CASSANDRA freezes it right after and the evidence is
-  in the vault.
+- **Scoring happens after the action starts.** Only the deny rules (files, programs, addresses) and
+  `--hold` stop a call before it runs. For everything else a fast agent can finish an action before Laya
+  scores it; CASSANDRA then freezes it and the evidence is in the vault. Start the agent with `--hold`
+  ([enforcement.md](enforcement.md)) to judge calls before they run.
 
 ## Containers and Kubernetes
 

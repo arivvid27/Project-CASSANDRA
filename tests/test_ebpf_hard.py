@@ -157,7 +157,7 @@ def _run_helper(script, *commands, wait=3.0):
         time.sleep(0.5)
     finally:
         helper.stdin.close()
-        helper.wait(timeout=10)
+        helper.wait(timeout=60)
     parsed = [json.loads(l) for l in lines if l.startswith("{")]
     return parsed, out, rc
 
@@ -283,7 +283,7 @@ def _run_exe(exe, path, *commands):
         time.sleep(0.5)
     finally:
         helper.stdin.close()
-        helper.wait(timeout=10)
+        helper.wait(timeout=60)
     return [json.loads(l) for l in lines if l.startswith("{")], rc
 
 

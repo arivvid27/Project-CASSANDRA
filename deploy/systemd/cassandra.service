@@ -21,7 +21,11 @@ Environment=CASSANDRA_LICENSE=/etc/cassandra/license.json
 Environment=CASSANDRA_EBPF_NO_SUDO=1
 Environment=HOME=/var/lib/cassandra
 Environment=XDG_STATE_HOME=/var/lib/cassandra/state
-ExecStart=/opt/cassandra/cassandra --auto-discover --ebpf
+# The "+" prefix runs this one line with full privileges (the rest of the unit stays hardened): it mounts
+# bpffs if needed and creates the directory the helper pins its probes in, so the kernel keeps enforcing
+# the deny rules if the daemon dies or is stopped. `cassandra --ebpf-release` removes them.
+ExecStartPre=+/bin/sh -c 'mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf; mkdir -p /sys/fs/bpf/cassandra; chown cassandra:cassandra /sys/fs/bpf/cassandra; chmod 0700 /sys/fs/bpf/cassandra'
+ExecStart=/opt/cassandra/cassandra --auto-discover --ebpf --ebpf-persist
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
@@ -45,7 +49,7 @@ PrivateDevices=yes
 # /var/lib/cassandra holds the quarantine vault and the trial/license state; logs go to the journal.
 StateDirectory=cassandra
 StateDirectoryMode=0700
-ReadWritePaths=-/var/lib/cassandra/vault -/var/lib/cassandra/state
+ReadWritePaths=-/var/lib/cassandra/vault -/var/lib/cassandra/state -/sys/fs/bpf/cassandra
 ConfigurationDirectory=cassandra
 
 # --- kernel and system -----------------------------------------------------------------------

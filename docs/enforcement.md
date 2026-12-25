@@ -117,7 +117,7 @@ Limits, stated plainly:
 |---|---|---|
 | Works on | an agent CASSANDRA starts itself (`--hold -- COMMAND`) | any guarded process, including ones found by `--auto-discover` |
 | Decides by | System 1 scoring each parked call | a fixed list of path prefixes, no model in the loop |
-| Covers | `execve`, `execveat`, `connect` (and `open` if asked) | every open (also io_uring, `openat2`, symlinked and relative paths) and every exec, judged on the resolved path |
+| Covers | `execve`, `execveat`, `connect` (and `open` if asked) | every open (also io_uring, `openat2`, symlinked and relative paths), every exec, delete, rename, link, truncate, chmod and chown of a protected path, and connect or send to a refused address, all judged on the kernel's own copy of the argument |
 | Needs | a kernel that grants a seccomp listener (not WSL2) | BTF and `fmod_ret` on `security_*` (works on the WSL2 kernel it was tested on) |
 | On a hit | the call fails with `EPERM`, the agent continues | the call fails with `EACCES` and the whole process is `SIGSTOP`ped; CASSANDRA freezes the tree and audits it |
 | Raced by threads | an *allow* can be raced by a multi-threaded agent | the check runs inside the kernel function itself, nothing to race |

@@ -478,9 +478,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 p.error("--scan-interval must be > 0")
             if args.agent_log_template and "{pid}" not in args.agent_log_template:
                 p.error("--agent-log-template must contain {pid}")
-        if (args.pid is None) != (args.telemetry is None) and not args.hold:
+        if (args.pid is None) != (args.telemetry is None) and not args.hold and not args.ebpf_release:
             p.error("--pid and --telemetry must be given together")
-        if args.pid is None and not args.agent and not args.auto_discover and not args.hold:
+        if args.pid is None and not args.agent and not args.auto_discover and not args.hold and not args.ebpf_release:
             p.error("--pid/--telemetry, --agent or --auto-discover is required unless --verify or --verify-chain is given")
     try:
         args.agents = _agent_list(args)
@@ -1157,7 +1157,12 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             whatever Laya would have scored, because the agent tried to take something it was denied."""
             if not ev.get("denied"):
                 return
-            what = ev.get("path") or ev.get("file") or "?"
+            what = ev.get("path") or ev.get("file")
+            if not what and ev.get("addr"):
+                what = f"{ev['addr']}:{ev.get('port', 0)}"
+            if not what and ev.get("ev") in ("kill", "ptrace"):
+                what = f"the guard (pid {ev.get('a1', '?')})"
+            what = what or "?"
             log.error("kernel refused %s by pid %s: %s", ev.get("ev"), ev.get("pid"), what)
             exporter.emit("kernel_denied", pid=root, call=ev.get("ev"), path=str(what))
             inbox.put(TelemetryEvent(

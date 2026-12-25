@@ -36,6 +36,13 @@ def test_systemd_unit_grants_exactly_the_four_capabilities_and_is_hardened():
     assert "--auto-discover" in svc["ExecStart"] and "--ebpf" in svc["ExecStart"]
 
 
+def test_systemd_unit_pins_the_probes_so_protection_outlives_the_daemon():
+    svc = unit()
+    assert "--ebpf-persist" in svc["ExecStart"]
+    assert "/sys/fs/bpf/cassandra" in svc["ReadWritePaths"]
+    assert svc["ExecStartPre"].startswith("+") and "mkdir -p /sys/fs/bpf/cassandra" in svc["ExecStartPre"]
+
+
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="systemd-analyze not installed")
 def test_systemd_unit_passes_systemd_analyze_verify(tmp_path):
     fake = tmp_path / "opt" / "cassandra"

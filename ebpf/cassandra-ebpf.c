@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -53,6 +54,30 @@ static unsigned self_pid;
 #define PIN_DIR "/sys/fs/bpf/cassandra"
 static struct { struct bpf_link *link; const char *name; } links[128];
 static int nlinks;
+
+/* Detaching a trampoline-based probe waits for an RCU grace period in the kernel (about a second on some
+ * kernels); doing them one after another made shutdown take longer than a minute with many probes. */
+static void *destroy_link(void *link)
+{
+	bpf_link__destroy(link);
+	return NULL;
+}
+
+static void detach_all(void)
+{
+	pthread_t tid[sizeof(links) / sizeof(links[0])];
+	int started = 0;
+
+	for (int i = 0; i < nlinks; i++) {
+		if (pthread_create(&tid[started], NULL, destroy_link, links[i].link) == 0)
+			started++;
+		else
+			bpf_link__destroy(links[i].link);
+	}
+	for (int i = 0; i < started; i++)
+		pthread_join(tid[i], NULL);
+	nlinks = 0;
+}
 
 static void keep_link(struct bpf_link *link, const char *name)
 {
@@ -1086,6 +1111,7 @@ int main(int argc, char **argv)
 	emit_stats();
 	emit_loss();
 	ring_buffer__free(rb);
+	detach_all();
 	if (g_hard)
 		bpf_object__close(g_hard);
 	bpf_object__close(obj);
