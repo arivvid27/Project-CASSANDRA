@@ -183,6 +183,7 @@ static __always_inline void fill_hdr(struct cass_hdr *h, u16 type, u32 pid, u32 
 	h->pid = pid;
 	h->tid = tid;
 	h->root = root;
+	h->hpid = (u32)(bpf_get_current_pid_tgid() >> 32);
 	h->uid = (u32)bpf_get_current_uid_gid();
 	h->type = type;
 	bpf_get_current_comm(h->comm, sizeof(h->comm));

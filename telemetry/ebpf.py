@@ -13,6 +13,7 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import re
 import shlex
 import subprocess
@@ -182,6 +183,48 @@ _CHANGE_VERBS = {
     "unlink": "delete", "rename": "rename or replace", "link": "hard link", "truncate": "truncate",
     "chmod": "change the mode of", "chown": "change the owner of",
 }
+
+
+def _show_arg(a: dict) -> str:
+    """One policy argument as text: files and strings as they are, sockets as a connection."""
+    t, name = a.get("t"), a.get("name") or f"arg{a.get('i', '?')}"
+    if t == "sock":
+        proto = {6: "tcp", 17: "udp", 1: "icmp"}.get(int(a.get("protocol", 0)), f"proto{a.get('protocol', 0)}")
+        fam6 = int(a.get("family", 2)) == 10
+        src, dst = str(a.get("saddr", "")), str(a.get("daddr", ""))
+        if fam6:
+            src, dst = f"[{src}]", f"[{dst}]"
+        text = f"{proto} {src}:{a.get('sport', 0)} -> {dst}:{a.get('dport', 0)}"
+        if a.get("bytes_sent") or a.get("bytes_received"):
+            text += f" (sent {a.get('bytes_sent', 0)} B, received {a.get('bytes_received', 0)} B)"
+        return f"{name}={text}"
+    if t == "sockaddr":
+        if a.get("path"):
+            return f"{name}=unix:{_clean(str(a['path']))}"
+        addr = str(a.get("addr", ""))
+        addr = f"[{addr}]" if ":" in addr else addr
+        return f"{name}={addr}:{a.get('port', 0)}"
+    v = a.get("v", "")
+    return f"{name}={_clean(str(v))[:200]}" if isinstance(v, str) else f"{name}={v}"
+
+
+def _render_policy(ev: dict, head: str) -> Rendered:
+    policy, func = _clean(str(ev.get("policy", "policy"))), _clean(str(ev.get("function", "")))
+    args = ", ".join(_show_arg(a) for a in ev.get("args", []))
+    line = f"{head} policy '{policy}'" + (f" {func}({args})" if func else f" hook {ev.get('hook')}({args})")
+    if "ret" in ev and ev.get("ret"):
+        line += f" = {ev['ret']}"
+    if ev.get("message"):
+        line += f"  [{_clean(str(ev['message']))}]"
+    if ev.get("actions"):
+        line += f"  [ENFORCED IN KERNEL: {', '.join(ev['actions'])}]"
+    proc = ev.get("process") or {}
+    if proc.get("binary"):
+        line += f"  <{_clean(str(proc['binary']))}"
+        if proc.get("container"):
+            line += f" in container {str(proc['container'])[:12]}"
+        line += ">"
+    return Rendered(redact(line), bool(ev.get("flag") or ev.get("denied")))
 
 
 def render(ev: dict) -> Rendered | None:
@@ -365,6 +408,8 @@ def render(ev: dict) -> Rendered | None:
         return Rendered(f"{head} loaded a new kernel with kexec  [KERNEL REPLACEMENT]", True)
     if kind in ("tls_read", "tls_write"):
         return None  # state for taint tracking only (see _Agent.taint); shown through the lines it annotates
+    if kind == "policy":
+        return _render_policy(ev, head)
     if kind == "alert":  # a rule of an external sensor (Falco, Tetragon) fired
         source = _clean(str(ev.get("source", "sensor")))
         rule, output = _clean(str(ev.get("rule", ""))), _clean(str(ev.get("output", "")))
@@ -481,6 +526,10 @@ class EbpfCollector:
         self._members_reply: tuple[int, list[int]] | None = None
         self._members_ready = threading.Event()
         self.pinned = 0  # probes pinned to outlive this process (persist on)
+        self._replies: dict[str, queue.Queue] = {}  # answers to commands that have one: hook, unpolicy, layout
+        self._reply_lock = threading.Lock()
+        # called with each event dict before it is sorted by agent: adds the policy and process context
+        self.enrich = None
         self._dead = threading.Event()
         self._reason = ""
         self._stats: dict[str, int] = {}
@@ -493,6 +542,8 @@ class EbpfCollector:
         self._loss: dict[int, tuple[int, int]] = {}
         # Node-wide mode: callables(event_dict, Rendered|None) for events of processes that are not guarded agents
         self.node_listeners: list = []
+        # callables(pid) run when an agent is registered
+        self.track_listeners: list = []
         self._node_lines: deque = deque(maxlen=1000)
         self.node_events_seen = 0
         # Set when something happened that discovery should look at now (a node-wide exec) instead of at its next scan
@@ -577,6 +628,11 @@ class EbpfCollector:
     def track(self, pid: int) -> None:
         with self._lock:
             self._agents.setdefault(pid, _Agent())
+        for fn in list(self.track_listeners):  # before the helper hears of it: the process is certainly still readable
+            try:
+                fn(int(pid))
+            except Exception:  # noqa: BLE001
+                log.exception("track listener failed")
         self._send(f"add {int(pid)}")
 
     def track_cgroup(self, pid: int, path: str) -> None:
@@ -650,6 +706,56 @@ class EbpfCollector:
         log.warning("kernel process family of pid %d unavailable: detached processes may be missed", root)
         return []
 
+    def _ask(self, kind: str, command: str, timeout: float, match=None) -> dict | None:
+        """Send a command and wait for the helper's reply of type ``kind`` (that satisfies ``match``)."""
+        with self._reply_lock:
+            q: queue.Queue = queue.Queue()
+            self._replies[kind] = q
+        try:
+            self._send(command)
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._dead.is_set():
+                    return None
+                try:
+                    reply = q.get(timeout=min(remaining, 0.2))
+                except queue.Empty:
+                    continue
+                if match is None or match(reply):
+                    return reply
+        finally:
+            with self._reply_lock:
+                self._replies.pop(kind, None)
+
+    def layout(self, timeout: float = 5.0) -> dict | None:
+        """The helper's struct sizes and offsets, to check against the supervisor's packer."""
+        return self._ask("layout", "layout", timeout)
+
+    def load_hook(self, policy: str, func: str, blob: bytes, hook_id: int, timeout: float = 30.0) -> tuple[bool, str]:
+        """Load and attach one policy sensor. (True, "") on success, else (False, the kernel's reason)."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,63}", policy) or not re.fullmatch(r"[A-Za-z0-9_.]{1,127}", func):
+            return False, "invalid policy or function name"
+        reply = self._ask("hook", f"hook {policy} {func} {blob.hex()}", timeout,
+                          match=lambda r: r.get("id") == hook_id and r.get("policy") == policy)
+        if reply is None:
+            return False, "the kernel helper did not answer"
+        return bool(reply.get("ok")), str(reply.get("error", ""))
+
+    def unload_policy(self, policy: str, timeout: float = 30.0) -> int:
+        """Remove every sensor of one policy; returns how many were removed."""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,63}", policy):
+            return 0
+        reply = self._ask("unpolicy", f"unpolicy {policy}", timeout, match=lambda r: r.get("policy") == policy)
+        return int(reply.get("removed", 0)) if reply else 0
+
+    def follow_add(self, bit: int, pid: int) -> None:
+        """Mark a process and its descendants as members of a followForks selector."""
+        self._send(f"follow add {int(bit)} {int(pid)}")
+
+    def follow_clear(self, bit: int) -> None:
+        self._send(f"follow clear {int(bit)}")
+
     def set_enforce(self, enabled: bool) -> None:
         """Refuse deny-listed opens/execs in the kernel and SIGSTOP the process, before the call returns."""
         self._send("enforce on" if enabled else "enforce off")
@@ -674,6 +780,11 @@ class EbpfCollector:
         elif kind == "members":
             self._members_reply = (int(ev.get("root", 0)), [int(p) for p in ev.get("pids", [])])
             self._members_ready.set()
+        elif kind in ("hook", "unpolicy", "layout"):
+            with self._reply_lock:
+                q = self._replies.get(kind)
+            if q is not None:
+                q.put(ev)
         elif kind == "persist":
             self.pinned = int(ev.get("pinned", 0))
             log.info("kernel probes pinned: %d (removed %d earlier pins)", self.pinned, int(ev.get("removed", 0)))
@@ -690,6 +801,12 @@ class EbpfCollector:
             if kind == "warn":
                 self._warnings.append(msg)
         elif "ev" in ev:
+            if self.enrich is not None:
+                try:
+                    self.enrich(ev)
+                except Exception:  # noqa: BLE001 - context is a convenience, never a reason to drop an event
+                    log.exception("event enrichment failed")
+                line = json.dumps(ev, separators=(",", ":"))
             self.add_event(ev, line.rstrip("\n"))
 
     def _ingest_loss(self, ev: dict) -> None:

@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import shlex
+import shutil
 import signal
 import threading
 import time
@@ -54,7 +55,7 @@ from core.snapshot import BACKENDS as SNAPSHOT_BACKENDS, SnapshotError, Snapshot
 from core.swarm import CollusionGraph
 from telemetry.ebpf import EbpfCollector, EbpfError
 from telemetry.sniffer import Sniffer
-from telemetry.sources import SOURCES, make_collector
+from telemetry.sources import SOURCES, make_collector, tetragon_running
 
 
 LAYA_THRESHOLD = 0.45
@@ -157,6 +158,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="With --ebpf: keep the probes, process tracking and deny rules in the kernel after CASSANDRA exits or "
         "is killed (needs the helper running as root)",
+    )
+    p.add_argument(
+        "--mode",
+        choices=["auto", "standalone", "companion"],
+        default="auto",
+        help="How --ebpf relates to Tetragon. standalone: CASSANDRA's own helper does the sensing and loads "
+        "--policy files itself. companion: the helper still guards (deny rules, process family, freezing) and "
+        "Tetragon's events and policies are read alongside it; Tetragon owns the policy language, so --policy is "
+        "refused. auto (default): companion if a Tetragon agent is running and its stream is reachable, else "
+        "standalone",
+    )
+    p.add_argument(
+        "--policy",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="With --ebpf: load Tetragon TracingPolicy files (YAML or JSON) or every one in a directory. Each policy "
+        "is its own set of kernel sensors; see docs/policies.md for what is supported (repeatable)",
+    )
+    p.add_argument(
+        "--policy-nodewide",
+        action="store_true",
+        help="Apply --policy to every process on the host instead of only the guarded agents",
+    )
+    p.add_argument(
+        "--policy-reload",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Look for added, changed and removed policy files this often and apply the difference (0 = never)",
+    )
+    p.add_argument(
+        "--policy-check",
+        nargs="+",
+        metavar="PATH",
+        help="Check that TracingPolicy files are accepted (no root, no kernel), print what is not, then exit",
+    )
+    p.add_argument(
+        "--ebpf-network",
+        action="store_true",
+        help="With --ebpf: report each guarded agent's TCP connections with their addresses and byte counts "
+        "(loads policies/network.yaml)",
     )
     p.add_argument(
         "--ebpf-release",
@@ -429,10 +472,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(f"unexpected argument {args.command[0]!r} (a command after -- needs --hold)")
     if args.source and args.source != "ebpf":
         args.ebpf = True  # an external sensor still means "kernel telemetry on"
+    explicit_ebpf_source = args.source == "ebpf"
     if args.ebpf and not args.source:
         args.source = "ebpf"
-    if args.source == "ebpf" and (args.source_file or args.source_command):
-        p.error("--source-file/--source-command only apply to --source tetragon or falco")
+    if args.mode != "auto" and args.source not in (None, "ebpf"):
+        p.error("--mode only applies to the built-in helper (--ebpf); --source tetragon/falco is already a read-only sensor")
+    if args.source == "ebpf" and (args.source_file or args.source_command) and (
+        args.mode == "standalone" or (explicit_ebpf_source and args.mode == "auto")
+    ):
+        p.error("--source-file/--source-command only apply to --source tetragon or falco, or to --mode companion")
+    if args.mode == "companion" and (args.policy or args.ebpf_network):
+        p.error("--mode companion leaves policies to Tetragon: remove --policy/--ebpf-network, or use --mode standalone")
+    if args.mode == "companion" and not args.ebpf:
+        p.error("--mode companion needs --ebpf (the helper guards while Tetragon senses)")
     if args.source in ("tetragon", "falco") and args.ebpf_loader:
         p.error("--ebpf-loader only applies to the built-in eBPF source")
     if args.source == "falco" and not (args.source_file or args.source_command):
@@ -466,7 +518,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.watch_cgroup = args.watch_cgroup or _env_list("CASSANDRA_WATCH_CGROUP", None)
     args.exclude_cmd = args.exclude_cmd or _env_list("CASSANDRA_EXCLUDE_CMD", "\n")
     args.export = args.export or split_specs(os.environ.get("CASSANDRA_EXPORT", ""))
-    if args.verify is None and args.verify_chain is None:
+    if (args.policy or args.ebpf_network) and (not args.ebpf or args.source != "ebpf"):
+        p.error("--policy and --ebpf-network need --ebpf (the built-in helper)")
+    if args.policy_reload < 0:
+        p.error("--policy-reload must be >= 0")
+    if args.verify is None and args.verify_chain is None and not args.policy_check:
         if args.auto_discover:
             if not (args.match_cmd or args.watch_cgroup):
                 p.error("--auto-discover needs --match-cmd and/or --watch-cgroup")
@@ -765,6 +821,8 @@ def license_info(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.policy_check:
+        return policy_check_cli(args)
     if args.machine_id:
         machine = license_mod.machine_hash()
         print(machine or "no machine id on this host", file=sys.stderr if not machine else sys.stdout)
@@ -863,13 +921,32 @@ def main(argv: list[str] | None = None) -> int:
     # CAP_BPF/CAP_PERFMON (capabilities are per thread) and keeps what it needs to freeze agents.
     collector: EbpfCollector | None = None
     if args.ebpf:
+        mode, why = resolve_mode(args)
+        args.resolved_mode = mode
+        if mode != "external":
+            logging.getLogger("cassandra").info("kernel sensing mode: %s (%s)", mode, why)
+        spawn = lambda _proc: privs.drop_helper_caps()  # noqa: E731
         collector = make_collector(
             args.source or "ebpf", args.source_command, args.source_file, args.ebpf_loader,
-            on_spawn=lambda _proc: privs.drop_helper_caps(),
+            on_spawn=spawn, companion=(mode == "companion"),
         )
+        failure: EbpfError | None = None
         try:
             collector.start()
         except EbpfError as exc:
+            failure = exc
+            if mode == "companion" and args.mode == "auto":
+                # Tetragon looked reachable but its stream is not: guard on our own rather than not at all
+                logging.getLogger("cassandra").warning("Tetragon stream unavailable (%s); running standalone", exc)
+                args.resolved_mode = "standalone"
+                collector = make_collector("ebpf", None, None, args.ebpf_loader, on_spawn=spawn)
+                try:
+                    collector.start()
+                    failure = None
+                except EbpfError as second:
+                    failure = second
+        if failure is not None:
+            exc = failure
             collector.stop()
             collector = None
             if not args.ebpf_optional:
@@ -897,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
                 collector.set_rate(args.ebpf_rate)
             if args.ebpf_node:
                 collector.set_node(args.ebpf_node)
+            state["policies"] = start_policies(args, collector)
         except EbpfError as exc:
             logging.getLogger("cassandra").error("could not configure the kernel helper: %s", exc)
     try:
@@ -904,9 +982,61 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if held is not None:
             held.shutdown() if held.supervisor is not None else held.abort()
+        if state.get("policies") is not None:
+            state["policies"].stop()
         if collector is not None:
             collector.stop()
         exporter.close()
+
+
+def resolve_mode(args) -> tuple[str, str]:
+    """(mode, reason): "external" for --source tetragon/falco, else "standalone" or "companion"."""
+    if args.source not in (None, "ebpf"):
+        return "external", "an external sensor is read"
+    if args.mode == "standalone":
+        return "standalone", "requested"
+    if args.mode == "companion":
+        return "companion", "requested"
+    if args.policy or args.ebpf_network:
+        return "standalone", "--policy and --ebpf-network load policies of our own"
+    if not tetragon_running():
+        return "standalone", "no Tetragon agent is running"
+    if not (args.source_file or args.source_command or shutil.which("tetra")):
+        return "standalone", "Tetragon is running but there is no `tetra` client or --source-file to read it with"
+    return "companion", "a Tetragon agent is running"
+
+
+def policy_check_cli(args) -> int:
+    try:
+        from telemetry import policy_runtime
+    except ImportError as exc:
+        print(f"cassandra: cannot read policies: {exc} (pip install pyyaml)", file=sys.stderr)
+        return 2
+    problems = policy_runtime.check_files(args.policy_check, args.policy_nodewide)
+    if not policy_runtime.policy_files(args.policy_check):
+        problems.append("no policy files found")
+    for line in problems:
+        print(line, file=sys.stderr)
+    if not problems:
+        print("ok: every policy is accepted")
+    return 1 if problems else 0
+
+
+def start_policies(args, collector):
+    """Load --policy files (and the stock network policy) into the helper; returns the manager or None."""
+    paths = list(args.policy)
+    if args.ebpf_network:
+        paths.append(str(Path(__file__).resolve().parent / "policies" / "network.yaml"))
+    if not paths:
+        return None
+    from telemetry.policy_runtime import PolicyManager
+
+    manager = PolicyManager(collector, paths, args.policy_nodewide)
+    collector.enrich = manager.enrich
+    manager.start(args.policy_reload)
+    for line in manager.status():
+        logging.getLogger("cassandra").info("policy %s", line)
+    return manager
 
 
 def configure_network(args, collector) -> None:
@@ -1158,10 +1288,14 @@ def run_guard(args, settings, vault_key, collector, exporter) -> int:
             if not ev.get("denied"):
                 return
             what = ev.get("path") or ev.get("file")
+            if not what and ev.get("ev") == "policy":
+                what = f"policy {ev.get('policy', '?')}: {ev.get('function', '')} ({', '.join(ev.get('actions', []))})"
             if not what and ev.get("addr"):
                 what = f"{ev['addr']}:{ev.get('port', 0)}"
             if not what and ev.get("ev") in ("kill", "ptrace"):
                 what = f"the guard (pid {ev.get('a1', '?')})"
+            if not what and ev.get("ev") == "alert":
+                what = f"{ev.get('source', 'sensor')} rule {ev.get('rule', '?')} ({ev.get('priority', '')})"
             what = what or "?"
             log.error("kernel refused %s by pid %s: %s", ev.get("ev"), ev.get("pid"), what)
             exporter.emit("kernel_denied", pid=root, call=ev.get("ev"), path=str(what))

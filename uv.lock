@@ -1020,6 +1020,7 @@ source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "psutil" },
+    { name = "pyyaml" },
 ]
 
 [package.optional-dependencies]
@@ -1041,6 +1042,7 @@ requires-dist = [
     { name = "cryptography" },
     { name = "laya", marker = "extra == 'laya'" },
     { name = "psutil" },
+    { name = "pyyaml" },
     { name = "textual", marker = "extra == 'tui'" },
 ]
 provides-extras = ["tui", "laya"]

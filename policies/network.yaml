@@ -1,0 +1,25 @@
+# Network detail for guarded agents: who they connect to, how much they send and receive.
+# Loaded by --ebpf-network. Every event carries the socket (addresses, ports, protocol, state) and,
+# on close, the bytes the connection moved in each direction.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: cassandra-network
+spec:
+  kprobes:
+  - call: tcp_connect
+    syscall: false
+    args:
+    - {index: 0, type: sock, label: socket}
+  - call: tcp_close
+    syscall: false
+    args:
+    - {index: 0, type: sock, label: socket}
+  - call: tcp_sendmsg
+    syscall: false
+    args:
+    - {index: 0, type: sock, label: socket}
+    - {index: 2, type: size_t, label: bytes}
+    selectors:
+    - matchArgs:
+      - {index: 2, operator: GreaterThan, values: ["65535"]}

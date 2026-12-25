@@ -25,7 +25,7 @@ Environment=XDG_STATE_HOME=/var/lib/cassandra/state
 # bpffs if needed and creates the directory the helper pins its probes in, so the kernel keeps enforcing
 # the deny rules if the daemon dies or is stopped. `cassandra --ebpf-release` removes them.
 ExecStartPre=+/bin/sh -c 'mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf; mkdir -p /sys/fs/bpf/cassandra; chown cassandra:cassandra /sys/fs/bpf/cassandra; chmod 0700 /sys/fs/bpf/cassandra'
-ExecStart=/opt/cassandra/cassandra --auto-discover --ebpf --ebpf-persist
+ExecStart=/opt/cassandra/cassandra --auto-discover --ebpf --ebpf-persist --policy /etc/cassandra/policies --policy-reload 10
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5

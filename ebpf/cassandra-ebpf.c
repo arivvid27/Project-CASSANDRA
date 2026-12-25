@@ -36,8 +36,10 @@
 #include <sys/vfs.h>
 #include <linux/magic.h>
 #include <unistd.h>
+#include <bpf/btf.h>
 
 #include "cassandra_event.h"
+#include "cassandra_policy.h"
 
 static volatile sig_atomic_t stop;
 static struct bpf_map *tracked_map, *cgroups_map, *stats_map, *ctl_map, *loss_map;
@@ -49,6 +51,8 @@ static struct bpf_map *deny_map; /* deny_paths of the hard object; NULL when it 
 static int hard_attached;
 static struct bpf_map *fs_map, *net_map, *protected_map;
 static unsigned self_pid;
+static int persisting; /* "persist on": new sensors are pinned as they load */
+static void pin_policy_links(int *pinned);
 
 /* Every attached tracepoint/security link, so "persist on" can pin them and outlive this process. */
 #define PIN_DIR "/sys/fs/bpf/cassandra"
@@ -177,14 +181,15 @@ static const char *ev_name(unsigned t)
 		[EV_MKNOD] = "mknod", [EV_CHROOT] = "chroot", [EV_CHOWN] = "chown", [EV_SOCKET] = "socket",
 		[EV_LISTEN] = "listen", [EV_ACCEPT] = "accept", [EV_KEYCTL] = "keyctl", [EV_SETGID] = "setgid",
 		[EV_CAPSET] = "capset", [EV_PERF_EVENT] = "perf_event_open", [EV_KEXEC] = "kexec",
+		[EV_POLICY] = "policy",
 	};
 	return t < sizeof(names) / sizeof(names[0]) && names[t] ? names[t] : "unknown";
 }
 
 static void print_hdr(const struct cass_hdr *h)
 {
-	printf("{\"ev\":\"%s\",\"ts\":%llu,\"pid\":%u,\"tid\":%u,\"root\":%u,\"uid\":%u,\"cgroup\":%llu,\"comm\":",
-	       ev_name(h->type), (unsigned long long)h->ts_ns, h->pid, h->tid, h->root, h->uid,
+	printf("{\"ev\":\"%s\",\"ts\":%llu,\"pid\":%u,\"tid\":%u,\"root\":%u,\"hpid\":%u,\"uid\":%u,\"cgroup\":%llu,\"comm\":",
+	       ev_name(h->type), (unsigned long long)h->ts_ns, h->pid, h->tid, h->root, h->hpid, h->uid,
 	       (unsigned long long)h->cgroup_id);
 	json_str(stdout, h->comm, sizeof(h->comm));
 	if (h->pad & HF_HARD)
@@ -205,6 +210,84 @@ static void print_addr(const struct cass_hdr *h)
 	printf(",\"family\":%u,\"addr\":\"%s\",\"port\":%u", h->family, buf, h->port);
 }
 
+static const char *const pol_type_names[] = {
+	[PA_NOP] = "nop", [PA_INT] = "int", [PA_UINT] = "uint", [PA_STRING] = "string", [PA_FD] = "fd",
+	[PA_FILE] = "file", [PA_PATH] = "path", [PA_SOCK] = "sock", [PA_SOCKADDR] = "sockaddr",
+	[PA_CHARBUF] = "char_buf", [PA_FILENAME] = "filename", [PA_BPRM] = "linux_binprm",
+};
+static const char *const pol_ns_names[NS_MAX] = { "uts", "ipc", "mnt", "pid", "net", "cgroup", "user", "time" };
+
+static void print_ip(const unsigned char *a)
+{
+	char buf[INET6_ADDRSTRLEN] = "";
+	static const unsigned char v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+	if (!memcmp(a, v4, sizeof(v4)))
+		inet_ntop(AF_INET, a + 12, buf, sizeof(buf));
+	else
+		inet_ntop(AF_INET6, a, buf, sizeof(buf));
+	printf("\"%s\"", buf);
+}
+
+static void print_policy_event(const void *data, size_t size)
+{
+	const struct pol_event *e = data;
+	if (size < offsetof(struct pol_event, arg))
+		return;
+	unsigned nargs = e->nargs > POL_MAX_ARGS ? POL_MAX_ARGS : e->nargs;
+	if (size < offsetof(struct pol_event, arg) + nargs * sizeof(struct pol_arg))
+		nargs = 0;
+	printf(",\"hook\":%u,\"sel\":%d,\"acted\":%u,\"ret\":%lld", e->hook_id, e->sel == 0xff ? -1 : e->sel,
+	       e->acted, (long long)e->ret);
+	printf(",\"ppid\":%u,\"auid\":%u,\"caps\":{\"effective\":\"%llx\",\"permitted\":\"%llx\",\"inheritable\":\"%llx\"}",
+	       e->proc.ppid, e->proc.auid, (unsigned long long)e->proc.cap_effective,
+	       (unsigned long long)e->proc.cap_permitted, (unsigned long long)e->proc.cap_inheritable);
+	printf(",\"start_ns\":%llu,\"ns\":{", (unsigned long long)e->proc.start_ns);
+	for (int i = 0; i < NS_MAX; i++)
+		printf("%s\"%s\":%u", i ? "," : "", pol_ns_names[i], e->proc.ns[i]);
+	printf("},\"args\":[");
+	for (unsigned i = 0; i < nargs; i++) {
+		const struct pol_arg *a = &e->arg[i];
+		const char *tn = a->type < sizeof(pol_type_names) / sizeof(pol_type_names[0]) && pol_type_names[a->type]
+					 ? pol_type_names[a->type] : "unknown";
+		printf("%s{\"i\":%u,\"t\":\"%s\"", i ? "," : "", a->idx, tn);
+		switch (a->type) {
+		case PA_INT:
+			printf(",\"v\":%lld", (long long)a->u.num);
+			break;
+		case PA_UINT:
+			printf(",\"v\":%llu", (unsigned long long)a->u.num);
+			break;
+		case PA_STRING: case PA_FD: case PA_FILE: case PA_PATH: case PA_FILENAME: case PA_BPRM: case PA_CHARBUF:
+			printf(",\"v\":");
+			json_str(stdout, a->u.str, a->len < POL_ARG_STR ? a->len : POL_ARG_STR);
+			break;
+		case PA_SOCK:
+			printf(",\"family\":%u,\"protocol\":%u,\"state\":%u,\"sport\":%u,\"dport\":%u,\"saddr\":",
+			       a->u.sock.family, a->u.sock.protocol, a->u.sock.state, a->u.sock.sport, a->u.sock.dport);
+			print_ip(a->u.sock.saddr);
+			printf(",\"daddr\":");
+			print_ip(a->u.sock.daddr);
+			printf(",\"bytes_received\":%llu,\"bytes_sent\":%llu,\"cookie\":%llu",
+			       (unsigned long long)a->u.sock.bytes_received, (unsigned long long)a->u.sock.bytes_sent,
+			       (unsigned long long)a->u.sock.cookie);
+			break;
+		case PA_SOCKADDR:
+			printf(",\"family\":%u,\"port\":%u,\"addr\":", a->u.sa.family, a->u.sa.port);
+			if (a->u.sa.family == AF_INET || a->u.sa.family == AF_INET6)
+				print_ip(a->u.sa.addr);
+			else
+				printf("\"\"");
+			if (a->u.sa.family == 1) {
+				printf(",\"path\":");
+				json_str(stdout, a->u.sa.path, sizeof(a->u.sa.path));
+			}
+			break;
+		}
+		putchar('}');
+	}
+	putchar(']');
+}
+
 static int on_event(void *ctx, void *data, size_t size)
 {
 	(void)ctx;
@@ -212,6 +295,11 @@ static int on_event(void *ctx, void *data, size_t size)
 	if (size < sizeof(*h))
 		return 0;
 	print_hdr(h);
+	if (h->type == EV_POLICY) {
+		print_policy_event(data, size);
+		puts("}");
+		return 0;
+	}
 
 	if (h->type == EV_EXEC && size >= sizeof(struct cass_exec_event)) {
 		const struct cass_exec_event *e = data;
@@ -512,7 +600,9 @@ static void persist(int on)
 			else
 				pinned++;
 		}
+		pin_policy_links(&pinned);
 	}
+	persisting = on;
 	printf("{\"type\":\"persist\",\"pinned\":%d,\"removed\":%d}\n", pinned, removed);
 	fflush(stdout);
 }
@@ -672,6 +762,396 @@ static void net_command(const char *args)
 	} else {
 		say("error", "usage: net deny|allow <address[/len]> | net default deny|allow");
 	}
+}
+
+/* ---- policies: one sensor per hook of a TracingPolicy ----------------------------------------------- */
+
+#define MAX_POLICIES 64
+#define MAX_HOOKS 32
+struct hook_inst {
+	struct bpf_object *obj;
+	struct bpf_link *link[2];
+	int nlink;
+};
+struct policy {
+	char name[64];
+	struct hook_inst hook[MAX_HOOKS];
+	int nhook;
+};
+static struct policy policies[MAX_POLICIES];
+static int npolicies;
+static char policy_obj_path[4096];
+static void *policy_obj_buf; /* read at startup: the helper cannot open files after it drops its capabilities */
+static size_t policy_obj_len;
+static struct cass_cfg g_cfg;
+static char last_libbpf[512];
+static int last_libbpf_sticky;
+static struct btf *vmlinux_btf;
+
+static int hex_decode(const char *hex, void *out, size_t n)
+{
+	if (strlen(hex) != n * 2)
+		return -1;
+	for (size_t i = 0; i < n; i++) {
+		unsigned v;
+		if (sscanf(hex + 2 * i, "%2x", &v) != 1)
+			return -1;
+		((unsigned char *)out)[i] = (unsigned char)v;
+	}
+	return 0;
+}
+
+/* How many arguments the kernel function takes, from its BTF; -1 when it has no BTF (fmod_ret needs it). */
+static int func_nargs(const char *func)
+{
+	if (!vmlinux_btf && !(vmlinux_btf = btf__load_vmlinux_btf()))
+		return -1;
+	int id = btf__find_by_name_kind(vmlinux_btf, func, BTF_KIND_FUNC);
+	if (id < 0)
+		return -1;
+	const struct btf_type *t = btf__type_by_id(vmlinux_btf, id);
+	const struct btf_type *proto = t ? btf__type_by_id(vmlinux_btf, t->type) : NULL;
+	return proto ? (int)btf_vlen(proto) : -1;
+}
+
+static void hook_result(const char *policy, const char *func, unsigned id, int rc, const char *why)
+{
+	printf("{\"type\":\"hook\",\"policy\":");
+	json_str(stdout, policy, strlen(policy));
+	printf(",\"func\":");
+	json_str(stdout, func, strlen(func));
+	printf(",\"id\":%u,\"ok\":%s", id, rc ? "false" : "true");
+	if (rc) {
+		printf(",\"error\":");
+		json_str(stdout, why, strlen(why));
+	}
+	puts("}");
+	fflush(stdout);
+}
+
+static void pin_hook_links(const struct policy *p, int hi)
+{
+	for (int k = 0; k < p->hook[hi].nlink; k++) {
+		char path[512];
+		snprintf(path, sizeof(path), PIN_DIR "/policy-%s-%d-%d", p->name, hi, k);
+		bpf_link__pin(p->hook[hi].link[k], path);
+	}
+}
+
+static void pin_policy_links(int *pinned)
+{
+	for (int i = 0; i < npolicies; i++)
+		for (int k = 0; k < policies[i].nhook; k++) {
+			pin_hook_links(&policies[i], k);
+			*pinned += policies[i].hook[k].nlink;
+		}
+}
+
+static void drop_hook(struct hook_inst *h)
+{
+	for (int k = 0; k < h->nlink; k++)
+		if (h->link[k])
+			bpf_link__destroy(h->link[k]);
+	if (h->obj)
+		bpf_object__close(h->obj);
+	memset(h, 0, sizeof(*h));
+}
+
+static struct policy *find_policy(const char *name, int create)
+{
+	for (int i = 0; i < npolicies; i++)
+		if (!strcmp(policies[i].name, name))
+			return &policies[i];
+	if (!create || npolicies >= MAX_POLICIES)
+		return NULL;
+	struct policy *p = &policies[npolicies++];
+	memset(p, 0, sizeof(*p));
+	snprintf(p->name, sizeof(p->name), "%s", name);
+	return p;
+}
+
+/* "hook <policy> <function> <hex of struct pol_hook>": load and attach one sensor. */
+static void hook_command(char *args)
+{
+	char policy[64], func[128], err[640] = "";
+	int off = 0;
+	struct pol_hook hk;
+	struct bpf_object *obj = NULL;
+	struct hook_inst inst = {0};
+	int rc = -EINVAL;
+	unsigned id = 0;
+	struct policy *p = NULL;
+
+	if (sscanf(args, "%63s %127s %n", policy, func, &off) < 2 || !off) {
+		say("error", "usage: hook <policy> <function> <hex>");
+		return;
+	}
+	if (hex_decode(args + off, &hk, sizeof(hk))) {
+		hook_result(policy, func, 0, -1, "malformed hook configuration (wrong size for this helper)");
+		return;
+	}
+	id = hk.hook_id;
+	if (!policy_obj_buf || !hard_attached) {
+		hook_result(policy, func, id, -1, "policies need the hard kernel layer (BTF) and cassandra-policy.bpf.o");
+		return;
+	}
+	p = find_policy(policy, 1);
+	if (!p || p->nhook >= MAX_HOOKS) {
+		hook_result(policy, func, id, -1, "too many policies or hooks");
+		return;
+	}
+	last_libbpf[0] = 0;
+	last_libbpf_sticky = 0;
+	obj = bpf_object__open_mem(policy_obj_buf, policy_obj_len, NULL);
+	if (!obj) {
+		snprintf(err, sizeof(err), "cannot open the policy object: %s", strerror(errno));
+		goto fail;
+	}
+	struct bpf_map *rodata = bpf_object__find_map_by_name(obj, ".rodata");
+	if (!rodata || bpf_map__value_size(rodata) != sizeof(g_cfg) || bpf_map__set_initial_value(rodata, &g_cfg, sizeof(g_cfg))) {
+		snprintf(err, sizeof(err), "policy object layout mismatch");
+		goto fail;
+	}
+	static const char *const shared[] = { "rb", "tracked", "gtracked", "cgroups", "stats", "agent_loss" };
+	for (unsigned i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
+		struct bpf_map *mine = bpf_object__find_map_by_name(obj, shared[i]);
+		struct bpf_map *theirs = bpf_object__find_map_by_name(g_obj, shared[i]);
+		if (!mine || !theirs || bpf_map__reuse_fd(mine, bpf_map__fd(theirs))) {
+			snprintf(err, sizeof(err), "cannot share map %s", shared[i]);
+			goto fail;
+		}
+	}
+	{
+		struct bpf_map *mine = bpf_object__find_map_by_name(obj, "follow");
+		struct bpf_map *theirs = g_hard ? bpf_object__find_map_by_name(g_hard, "follow") : NULL;
+		if (mine && theirs && bpf_map__reuse_fd(mine, bpf_map__fd(theirs))) {
+			snprintf(err, sizeof(err), "cannot share map follow");
+			goto fail;
+		}
+	}
+	char want[2][32] = { "", "" };
+	switch (hk.mode) {
+	case PM_KPROBE:
+		snprintf(want[0], sizeof(want[0]), "pol_kprobe");
+		break;
+	case PM_KRETPROBE:
+		snprintf(want[0], sizeof(want[0]), "pol_save");
+		snprintf(want[1], sizeof(want[1]), "pol_kretprobe");
+		break;
+	case PM_FMOD: {
+		int n = func_nargs(func);
+		if (n < 0 || n > 6) {
+			snprintf(err, sizeof(err), "%s has no BTF prototype this kernel can attach to (Override needs a security_* hook or an error-injectable function)", func);
+			goto fail;
+		}
+		snprintf(want[0], sizeof(want[0]), "pol_fmod_%d", n);
+		break;
+	}
+	default:
+		snprintf(err, sizeof(err), "unknown hook mode %u", hk.mode);
+		goto fail;
+	}
+	struct bpf_program *prog;
+	bpf_object__for_each_program(prog, obj) {
+		const char *name = bpf_program__name(prog);
+		int use = !strcmp(name, want[0]) || (want[1][0] && !strcmp(name, want[1]));
+		bpf_program__set_autoload(prog, use);
+		if (use && hk.mode == PM_FMOD && (rc = bpf_program__set_attach_target(prog, 0, func))) {
+			snprintf(err, sizeof(err), "%s cannot be hooked: %s", func, strerror(-rc));
+			goto fail;
+		}
+	}
+	rc = bpf_object__load(obj);
+	if (rc) {
+		snprintf(err, sizeof(err), "load failed: %s%s%s", strerror(-rc), last_libbpf[0] ? ": " : "", last_libbpf);
+		goto fail;
+	}
+	struct bpf_map *hook_map = bpf_object__find_map_by_name(obj, "hook");
+	__u32 zero = 0;
+	if (!hook_map || bpf_map__update_elem(hook_map, &zero, sizeof(zero), &hk, sizeof(hk), BPF_ANY)) {
+		snprintf(err, sizeof(err), "cannot write the hook configuration");
+		goto fail;
+	}
+	bpf_object__for_each_program(prog, obj) {
+		const char *name = bpf_program__name(prog);
+		if (!bpf_program__autoload(prog))
+			continue;
+		struct bpf_link *link;
+		if (hk.mode == PM_FMOD)
+			link = bpf_program__attach(prog);
+		else
+			link = bpf_program__attach_kprobe(prog, !strcmp(name, "pol_kretprobe"), func);
+		rc = libbpf_get_error(link);
+		if (rc) {
+			snprintf(err, sizeof(err), "cannot attach to %s: %s%s%s", func, strerror(-rc),
+				 last_libbpf[0] ? ": " : "", last_libbpf);
+			goto fail;
+		}
+		if (inst.nlink < 2)
+			inst.link[inst.nlink++] = link;
+	}
+	inst.obj = obj;
+	p->hook[p->nhook] = inst;
+	if (persisting)
+		pin_hook_links(p, p->nhook);
+	p->nhook++;
+	hook_result(policy, func, id, 0, "");
+	return;
+fail:
+	for (int k = 0; k < inst.nlink; k++)
+		bpf_link__destroy(inst.link[k]);
+	if (obj)
+		bpf_object__close(obj);
+	if (p && !p->nhook && p == &policies[npolicies - 1])
+		npolicies--; /* a policy with nothing loaded is not a policy */
+	hook_result(policy, func, id, rc ? rc : -1, err[0] ? err : "failed");
+}
+
+static void *drop_hook_thread(void *h)
+{
+	drop_hook(h);
+	return NULL;
+}
+
+/* "unpolicy <name>": remove every sensor of one policy; the rest keep running. */
+static void unpolicy_command(const char *name)
+{
+	struct policy *p = find_policy(name, 0);
+	printf("{\"type\":\"unpolicy\",\"policy\":");
+	json_str(stdout, name, strlen(name));
+	if (!p) {
+		puts(",\"removed\":0}");
+		fflush(stdout);
+		return;
+	}
+	pthread_t tid[MAX_HOOKS];
+	int started = 0, removed = p->nhook;
+	for (int i = 0; i < p->nhook; i++) {
+		char path[512];
+		for (int k = 0; k < p->hook[i].nlink; k++) {
+			snprintf(path, sizeof(path), PIN_DIR "/policy-%s-%d-%d", p->name, i, k);
+			unlink(path);
+		}
+		if (pthread_create(&tid[started], NULL, drop_hook_thread, &p->hook[i]) == 0)
+			started++;
+		else
+			drop_hook(&p->hook[i]);
+	}
+	for (int i = 0; i < started; i++)
+		pthread_join(tid[i], NULL);
+	*p = policies[--npolicies];
+	printf(",\"removed\":%d}\n", removed);
+	fflush(stdout);
+}
+
+static void drop_all_policies(void)
+{
+	pthread_t tid[512];
+	int started = 0, cap = (int)(sizeof(tid) / sizeof(tid[0]));
+	for (int i = 0; i < npolicies; i++)
+		for (int k = 0; k < policies[i].nhook; k++) {
+			if (started < cap && pthread_create(&tid[started], NULL, drop_hook_thread, &policies[i].hook[k]) == 0)
+				started++;
+			else
+				drop_hook(&policies[i].hook[k]);
+		}
+	for (int i = 0; i < started; i++)
+		pthread_join(tid[i], NULL);
+	npolicies = 0;
+}
+
+static void follow_set(struct bpf_map *m, unsigned pid, __u64 bit)
+{
+	__u32 key = pid;
+	__u64 v = 0;
+	bpf_map__lookup_elem(m, &key, sizeof(key), &v, sizeof(v), 0);
+	v |= bit;
+	bpf_map__update_elem(m, &key, sizeof(key), &v, sizeof(v), BPF_ANY);
+}
+
+/* follow add <bit> <pid>: the process and everything under it carry selector bit <bit> (0-63).
+ * follow clear <bit>: nobody carries it any more. */
+static void follow_command(const char *args)
+{
+	unsigned bit, pid;
+	struct bpf_map *m = g_hard ? bpf_object__find_map_by_name(g_hard, "follow") : NULL;
+	if (!m) {
+		say("error", "follow: the hard kernel layer is not loaded");
+		return;
+	}
+	if (sscanf(args, "add %u %u", &bit, &pid) == 2 && bit < 64) {
+		/* the process, then what already descends from it: the fork hook only sees later forks */
+		follow_set(m, pid, 1ULL << bit);
+		for (int pass = 0; pass < 4; pass++) {
+			DIR *d = opendir("/proc");
+			struct dirent *de;
+			int added = 0;
+			while (d && (de = readdir(d))) {
+				char *end, path[64], buf[512];
+				unsigned c = (unsigned)strtoul(de->d_name, &end, 10), pp;
+				if (*end || !c)
+					continue;
+				snprintf(path, sizeof(path), "/proc/%u/stat", c);
+				FILE *f = fopen(path, "r");
+				if (!f)
+					continue;
+				size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+				fclose(f);
+				buf[got] = 0;
+				char *cp = strrchr(buf, ')');
+				if (!cp || sscanf(cp + 1, " %*c %u", &pp) != 1)
+					continue;
+				__u32 pk = pp, ck = c;
+				__u64 pv = 0, cv = 0;
+				if (bpf_map__lookup_elem(m, &pk, sizeof(pk), &pv, sizeof(pv), 0) || !(pv & (1ULL << bit)))
+					continue;
+				bpf_map__lookup_elem(m, &ck, sizeof(ck), &cv, sizeof(cv), 0);
+				if (!(cv & (1ULL << bit))) {
+					follow_set(m, c, 1ULL << bit);
+					added = 1;
+				}
+			}
+			if (d)
+				closedir(d);
+			if (!added)
+				break;
+		}
+	} else if (sscanf(args, "clear %u", &bit) == 1 && bit < 64) {
+		__u32 key, next;
+		__u64 v;
+		int have = !bpf_map__get_next_key(m, NULL, &key, sizeof(key));
+		while (have) {
+			have = !bpf_map__get_next_key(m, &key, &next, sizeof(key));
+			if (!bpf_map__lookup_elem(m, &key, sizeof(key), &v, sizeof(v), 0) && (v & (1ULL << bit))) {
+				v &= ~(1ULL << bit);
+				if (v)
+					bpf_map__update_elem(m, &key, sizeof(key), &v, sizeof(v), BPF_ANY);
+				else
+					bpf_map__delete_elem(m, &key, sizeof(key), 0);
+			}
+			key = next;
+		}
+	} else {
+		say("error", "usage: follow add <bit> <pid> | follow clear <bit>");
+	}
+}
+
+static void layout_command(void)
+{
+	printf("{\"type\":\"layout\",\"pol_hook\":%zu,\"pol_arg_cfg\":%zu,\"pol_sel\":%zu,\"pol_match\":%zu,"
+	       "\"pol_ns_match\":%zu,\"pol_event\":%zu,\"pol_arg\":%zu,\"pol_proc\":%zu,"
+	       "\"off_hook_args\":%zu,\"off_hook_sel\":%zu,\"off_sel_pids\":%zu,\"off_sel_follow_bit\":%zu,"
+	       "\"off_sel_ns\":%zu,\"off_sel_caps_mask\":%zu,\"off_sel_bin_len\":%zu,\"off_sel_bin\":%zu,"
+	       "\"off_sel_match\":%zu,\"off_sel_actions\":%zu,\"off_match_vlen\":%zu,\"off_match_v\":%zu,"
+	       "\"off_arg_u\":%zu,\"off_event_arg\":%zu,\"off_event_proc\":%zu}\n",
+	       sizeof(struct pol_hook), sizeof(struct pol_arg_cfg), sizeof(struct pol_sel), sizeof(struct pol_match),
+	       sizeof(struct pol_ns_match), sizeof(struct pol_event), sizeof(struct pol_arg), sizeof(struct pol_proc),
+	       offsetof(struct pol_hook, args), offsetof(struct pol_hook, sel), offsetof(struct pol_sel, pids),
+	       offsetof(struct pol_sel, follow_bit), offsetof(struct pol_sel, ns), offsetof(struct pol_sel, caps_mask),
+	       offsetof(struct pol_sel, bin_len), offsetof(struct pol_sel, bin), offsetof(struct pol_sel, match),
+	       offsetof(struct pol_sel, actions), offsetof(struct pol_match, vlen), offsetof(struct pol_match, v),
+	       offsetof(struct pol_arg, u), offsetof(struct pol_event, arg), offsetof(struct pol_event, proc));
+	fflush(stdout);
 }
 
 /*
@@ -836,6 +1316,14 @@ static void handle_command(char *line)
 			say("error", "uprobe: %s is not a file", line + 7);
 		else if (!attach_tls(line + 7))
 			say("warn", "uprobe: no SSL_read/SSL_write found in %s", line + 7);
+	} else if (!strncmp(line, "hook ", 5)) {
+		hook_command(line + 5);
+	} else if (!strncmp(line, "unpolicy ", 9)) {
+		unpolicy_command(line + 9);
+	} else if (!strncmp(line, "follow ", 7)) {
+		follow_command(line + 7);
+	} else if (!strcmp(line, "layout")) {
+		layout_command();
 	} else if (!strcmp(line, "quit")) {
 		stop = 1;
 	} else if (*line) {
@@ -902,6 +1390,23 @@ static int libbpf_print(enum libbpf_print_level level, const char *fmt, va_list 
 		buf[--n] = 0;
 	if (level == LIBBPF_WARN && strstr(buf, "kexec_"))
 		return 0; /* kernels built without kexec have no such tracepoint: not worth a warning */
+	if (level == LIBBPF_WARN && strstr(buf, "BEGIN PROG LOAD LOG")) {
+		/* the kernel's own reason is the first line of the log: keep it over the generic failures that follow */
+		char *line = strchr(strstr(buf, "BEGIN PROG LOAD LOG"), '\n');
+		if (line && line[1]) {
+			line++;
+			size_t len = strcspn(line, "\n");
+			if (len > sizeof(last_libbpf) - 1)
+				len = sizeof(last_libbpf) - 1;
+			memcpy(last_libbpf, line, len);
+			last_libbpf[len] = 0;
+			last_libbpf_sticky = 1;
+		}
+	} else if (level == LIBBPF_WARN && !last_libbpf_sticky) {
+		size_t keep = n > sizeof(last_libbpf) - 1 ? sizeof(last_libbpf) - 1 : n;
+		memcpy(last_libbpf, buf + n - keep, keep);
+		last_libbpf[keep] = 0;
+	}
 	say(level == LIBBPF_WARN ? "warn" : "info", "libbpf: %s", buf);
 	return 0;
 }
@@ -927,6 +1432,25 @@ int main(int argc, char **argv)
 	{
 		char *slash = strrchr(hard_obj, '/');
 		strcpy(slash ? slash + 1 : hard_obj, "cassandra-hard.bpf.o");
+	}
+	{
+		char *slash;
+		snprintf(policy_obj_path, sizeof(policy_obj_path), "%s", default_obj);
+		slash = strrchr(policy_obj_path, '/');
+		strcpy(slash ? slash + 1 : policy_obj_path, "cassandra-policy.bpf.o");
+		FILE *pf = fopen(policy_obj_path, "rb");
+		if (pf) {
+			struct stat pst;
+			if (!fstat(fileno(pf), &pst) && pst.st_size > 0 && pst.st_size < (16 << 20) &&
+			    (policy_obj_buf = malloc((size_t)pst.st_size)) &&
+			    fread(policy_obj_buf, 1, (size_t)pst.st_size, pf) == (size_t)pst.st_size)
+				policy_obj_len = (size_t)pst.st_size;
+			else {
+				free(policy_obj_buf);
+				policy_obj_buf = NULL;
+			}
+			fclose(pf);
+		}
 	}
 	const char *obj_path = default_obj;
 	int no_hard = 0;
@@ -989,6 +1513,7 @@ int main(int argc, char **argv)
 	mount_bpffs();
 	if (check_layout(&cfg))
 		return 3;
+	g_cfg = cfg;
 
 	struct bpf_object *obj = bpf_object__open_file(obj_path, NULL);
 	if (!obj) {
@@ -1070,7 +1595,7 @@ int main(int argc, char **argv)
 	if (check_only)
 		return 0;
 
-	char cmd[512];
+	static char cmd[1 << 18]; /* a policy hook arrives as one hex line */
 	int cmd_len = 0;
 	time_t last_stats = time(NULL);
 	while (!stop) {
@@ -1111,6 +1636,7 @@ int main(int argc, char **argv)
 	emit_stats();
 	emit_loss();
 	ring_buffer__free(rb);
+	drop_all_policies();
 	detach_all();
 	if (g_hard)
 		bpf_object__close(g_hard);

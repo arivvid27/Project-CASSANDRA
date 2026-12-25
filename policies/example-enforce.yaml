@@ -1,0 +1,27 @@
+# Example, not loaded by default. Ends any agent that opens the SSH private key, and makes opening
+# the AWS credentials file fail with EACCES (the second one is Override, which needs a security_* hook).
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: protect-credentials
+spec:
+  kprobes:
+  - call: security_file_permission
+    syscall: false
+    args:
+    - {index: 0, type: file}
+    - {index: 1, type: int}
+    selectors:
+    - matchArgs:
+      - {index: 0, operator: Postfix, values: ["/.ssh/id_rsa", "/.ssh/id_ed25519"]}
+      matchActions:
+      - {action: Sigkill}
+  - call: security_file_open
+    syscall: false
+    args:
+    - {index: 0, type: file}
+    selectors:
+    - matchArgs:
+      - {index: 0, operator: Postfix, values: ["/.aws/credentials"]}
+      matchActions:
+      - {action: Override, argError: -13}

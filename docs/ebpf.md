@@ -38,6 +38,7 @@ running, every guarded agent is frozen and sealed as `inconclusive` unless `--eb
 | `--ebpf-deny-net CIDR` | Refuse connecting or sending to this address range (repeatable). See [Network and the guard itself](#network-rules-and-protecting-the-guard). |
 | `--ebpf-allow-net CIDR` | Allow only these ranges (repeatable); everything else except loopback is refused. Include your DNS resolver. |
 | `--ebpf-persist` | Pin the probes under `/sys/fs/bpf/cassandra` so the kernel keeps enforcing if CASSANDRA stops or dies. Needs the built-in helper and root (or a pre-created pin directory). |
+| `--policy PATH` | Load Tetragon `TracingPolicy` files or a directory of them (repeatable). See [policies.md](policies.md). Also `--policy-nodewide`, `--policy-reload SECONDS`, `--policy-check PATH` and `--ebpf-network`. |
 | `--ebpf-release` | Remove the pinned probes and exit. Run it as root when you retire a guard. |
 | `--ebpf-rate N` | Bulk events one agent may emit per second before the kernel counts and drops the rest (default 20000, 0 = unlimited). See [Many agents, loss and fairness](#many-agents-loss-and-fairness). |
 | `--ebpf-node [N]` | Node-wide mode: also report security-relevant events of processes that are not guarded agents (default 5000 a second). See [Node-wide mode](#node-wide-mode). |

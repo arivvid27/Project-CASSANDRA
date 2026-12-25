@@ -44,6 +44,37 @@ is scored, so a thin sensor policy means thin telemetry. `--agent-cgroup` needs 
 client inside CASSANDRA, so that no gRPC dependency is added; use `--source-command` for any other
 command that prints Tetragon JSON.
 
+## Modes: standalone and companion
+
+`--mode` says how CASSANDRA's own kernel helper relates to a Tetragon agent on the same host.
+
+| Mode | What runs | Who owns policies |
+|---|---|---|
+| `standalone` | CASSANDRA's helper senses, enforces and loads `--policy` files | CASSANDRA |
+| `companion` | The helper still guards (deny and allow lists, process family, self-protection, freezing). Tetragon's event stream is read alongside it and attributed to the same agents | Tetragon |
+| `auto` (default) | `companion` if a Tetragon agent is running and its stream can be read (a `tetra` client on the PATH, or `--source-file` / `--source-command`), otherwise `standalone` | whichever applies |
+
+```bash
+cassandra --auto-discover --match-cmd my-agent --ebpf                        # picks the mode itself
+cassandra --auto-discover --match-cmd my-agent --ebpf --mode companion --source-file /var/run/cilium/tetragon/tetragon.log
+```
+
+In companion mode:
+
+- Tetragon's exec, exit and fork events are dropped, because the helper already reports them with the right agent.
+  Everything else it reports about a guarded agent joins the same stream, scored and rendered like any other kernel event.
+- A call Tetragon killed or overrode (`Sigkill`, `Signal`, `Override`) counts as a kernel refusal: the agent is frozen and audited.
+- Events are matched to agents by the process id the host kernel uses, which the helper reports as `hpid`
+  next to the id as seen from CASSANDRA's own PID namespace. So the match holds in a container or a nested namespace too.
+- `--policy` and `--ebpf-network` are refused: the policy language belongs to Tetragon here, and loading the same
+  hooks twice would only double the load and the enforcement.
+- If the Tetragon stream cannot be opened, `auto` runs standalone and logs why; an explicit `--mode companion` fails.
+  If the stream ends later, the guard keeps running and the loss shows as a warning.
+
+Both were run together against a real Tetragon (built from its source) on one kernel; the results, numbers and limits are in
+[tetragon-testing.md](tetragon-testing.md). `--source tetragon` is still there for
+the case where Tetragon is the only sensor and CASSANDRA loads nothing.
+
 ## Swarm collusion detection
 
 With kernel telemetry on, CASSANDRA correlates the guarded agents with each other. It flags:

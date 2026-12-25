@@ -100,6 +100,15 @@ struct {
 
 #include "cassandra_loss.h"
 
+/* tgid -> bitmask of the policy selectors (matchPIDs followForks) this process descends from.
+ * The policy sensors (cassandra-policy.bpf.o) read it; the loader seeds it and the handlers below keep it. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u32);
+	__type(value, u64);
+} follow SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, 4096);
@@ -273,6 +282,7 @@ static __always_inline struct cass_event *begin(u16 type, u32 pid, u32 tid, u32 
 	e->h.pid = pid;
 	e->h.tid = tid;
 	e->h.root = root;
+	e->h.hpid = (u32)(bpf_get_current_pid_tgid() >> 32);
 	e->h.uid = (u32)bpf_get_current_uid_gid();
 	e->h.type = type;
 	e->h.pad = flags | HF_HARD;
@@ -639,6 +649,33 @@ int BPF_PROG(hard_fork, struct task_struct *parent, struct task_struct *child)
 	u32 ns = ns_tgid(child);
 	if (ns)
 		bpf_map_update_elem(&tracked, &ns, &root, BPF_ANY);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_fork")
+int BPF_PROG(hard_follow_fork, struct task_struct *parent, struct task_struct *child)
+{
+	if (BPF_CORE_READ(child, pid) != BPF_CORE_READ(child, tgid))
+		return 0;
+	u32 p = ns_tgid(parent);
+	u64 *bits = p ? bpf_map_lookup_elem(&follow, &p) : 0;
+	if (!bits)
+		return 0;
+	u64 v = *bits;
+	u32 c = ns_tgid(child);
+	if (c)
+		bpf_map_update_elem(&follow, &c, &v, BPF_ANY);
+	return 0;
+}
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(hard_follow_exit, struct task_struct *task)
+{
+	if (BPF_CORE_READ(task, signal, live.counter))
+		return 0;
+	u32 ns = ns_tgid(task);
+	if (ns)
+		bpf_map_delete_elem(&follow, &ns);
 	return 0;
 }
 

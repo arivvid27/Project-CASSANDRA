@@ -37,9 +37,19 @@ struct dentry {
 	struct inode *d_inode;
 };
 
+struct vfsmount {
+	struct dentry *mnt_root;
+};
+
 struct path {
-	void *mnt;
+	struct vfsmount *mnt;
 	struct dentry *dentry;
+};
+
+struct mount {
+	struct mount *mnt_parent;
+	struct dentry *mnt_mountpoint;
+	struct vfsmount mnt;
 };
 
 struct super_block {
@@ -58,12 +68,30 @@ struct file {
 	unsigned int f_mode;
 };
 
+struct in6_addr_k { u8 s6_addr[16]; };
+
 struct sock_common {
+	u32 skc_daddr;
+	u32 skc_rcv_saddr;
+	u16 skc_dport; /* network order */
+	u16 skc_num; /* host order */
 	unsigned short skc_family;
+	unsigned char skc_state;
+	struct in6_addr_k skc_v6_daddr;
+	struct in6_addr_k skc_v6_rcv_saddr;
 };
 
 struct sock {
 	struct sock_common __sk_common;
+	u16 sk_protocol; /* a bitfield on some kernels: read it with BPF_CORE_READ_BITFIELD_PROBED */
+	u64 sk_cookie_unused;
+};
+
+struct tcp_sock {
+	struct sock inet_conn_sk_unused;
+	u64 bytes_received;
+	u64 bytes_sent;
+	u64 bytes_acked;
 };
 
 struct socket {
@@ -99,12 +127,50 @@ struct signal_struct {
 	atomic_t live;
 };
 
+struct user_namespace { struct ns_common ns; };
+struct uts_namespace { struct ns_common ns; };
+struct ipc_namespace { struct ns_common ns; };
+struct mnt_namespace { struct ns_common ns; };
+struct net { struct ns_common ns; };
+struct cgroup_namespace { struct ns_common ns; };
+struct time_namespace { struct ns_common ns; };
+
+struct nsproxy {
+	struct uts_namespace *uts_ns;
+	struct ipc_namespace *ipc_ns;
+	struct mnt_namespace *mnt_ns;
+	struct pid_namespace *pid_ns_for_children;
+	struct net *net_ns;
+	struct time_namespace *time_ns;
+	struct cgroup_namespace *cgroup_ns;
+};
+
+struct fdtable {
+	unsigned int max_fds;
+	struct file **fd;
+};
+
+struct files_struct {
+	struct fdtable *fdt;
+};
+
+struct mm_struct {
+	struct file *exe_file;
+};
+
 struct task_struct {
 	int pid;
 	int tgid;
 	struct pid *thread_pid;
 	struct task_struct *group_leader;
+	struct task_struct *real_parent;
 	struct signal_struct *signal;
+	struct files_struct *files;
+	struct nsproxy *nsproxy;
+	struct mm_struct *mm;
+	const struct cred *cred;
+	kuid_t loginuid;
+	u64 start_boottime;
 };
 
 struct kernel_siginfo;
@@ -115,7 +181,6 @@ struct sockaddr {
 };
 
 struct in_addr_k { u32 s_addr; };
-struct in6_addr_k { u8 s6_addr[16]; };
 
 struct sockaddr_in {
 	unsigned short sin_family;
@@ -137,7 +202,18 @@ struct sockaddr_un {
 
 struct cred {
 	kuid_t euid;
+	kernel_cap_t cap_inheritable;
+	kernel_cap_t cap_permitted;
 	kernel_cap_t cap_effective;
+	struct user_namespace *user_ns;
+};
+
+struct filename {
+	const char *name;
+};
+
+struct linux_binprm {
+	const char *filename;
 };
 
 #pragma clang attribute pop

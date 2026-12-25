@@ -8,6 +8,9 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef long long s64;
+typedef signed char s8;
+typedef short s16;
+typedef int s32;
 #else
 #include <stdint.h>
 typedef uint8_t u8;
@@ -15,6 +18,9 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
+typedef int8_t s8;
+typedef int16_t s16;
+typedef int32_t s32;
 #endif
 
 enum cass_event_type {
@@ -58,6 +64,7 @@ enum cass_event_type {
 	EV_CAPSET, /* capset(): the process changed its capabilities */
 	EV_PERF_EVENT, /* perf_event_open(): a0: type, a1: pid observed */
 	EV_KEXEC, /* kexec_load / kexec_file_load: replace the running kernel */
+	EV_POLICY, /* an event from a TracingPolicy hook: see cassandra_policy.h */
 };
 
 /* cass_hdr.pad: where an event came from and what the kernel did about it. */
@@ -133,6 +140,7 @@ struct cass_hdr {
 	u32 tid;
 	u32 uid;
 	u32 root; /* the guarded agent (root pid) this process belongs to */
+	u32 hpid; /* tgid as the kernel numbers it (what Tetragon reports), whatever PID namespace we run in */
 	u16 type;
 	u16 family; /* AF_* for network events */
 	u16 port; /* host byte order */

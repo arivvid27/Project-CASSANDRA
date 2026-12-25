@@ -36,6 +36,7 @@ log = logging.getLogger("cassandra")
 SOURCES = ("ebpf", "tetragon", "falco")
 DEFAULT_COMMANDS = {"tetragon": ["tetra", "getevents", "-o", "json"]}
 MAX_ANCESTOR_HOPS = 32
+_BLOCKING_ACTIONS = {"sigkill", "signal", "override"}
 MAX_TREE = 65536
 
 _WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")
@@ -65,6 +66,12 @@ class TreeTracker:
     def forget(self, pid: int) -> None:
         with self._lock:
             self._owner.pop(pid, None)
+
+    def learn(self, pid: int, root: int) -> None:
+        """Another sensor already knows ``pid`` belongs to ``root``."""
+        with self._lock:
+            if pid != root and self._owner.get(pid) != root:
+                self._remember(pid, root)
 
     def attribute(self, pid: int, ppid: int | None = None) -> int | None:
         with self._lock:
@@ -150,6 +157,9 @@ def translate_tetragon(obj: dict) -> dict | None:
 def _tetragon_probe(body: dict) -> dict | None:
     proc, parent = body.get("process", {}), body.get("parent", {})
     base = {**_tetragon_process(proc), "ppid": int(parent.get("pid") or 0)}
+    action = str(body.get("action", "")).replace("KPROBE_ACTION_", "").lower()
+    if action in _BLOCKING_ACTIONS:
+        base["action"] = action
     func = str(body.get("function_name") or body.get("subsys", "") + "/" + body.get("event", ""))
     args = body.get("args") or []
     sock = next((a["sock_arg"] for a in args if "sock_arg" in a), None)
@@ -341,8 +351,90 @@ class ExternalCollector(EbpfCollector):
         return self._failure_reason() or f"{self.source} stream ended"
 
 
-def make_collector(source: str, command: str | None, path: str | None, ebpf_loader: str | None, on_spawn=None) -> EbpfCollector:
-    """The collector for ``--source`` (the built-in helper for ``ebpf``)."""
+
+
+class CompanionCollector(EbpfCollector):
+    """Cassandra's own helper (hard layer, process family, deny rules) plus Tetragon's event stream.
+
+    The helper stays the source of truth for who is an agent and for everything the guard enforces.
+    Tetragon adds what its policies observe. Its exec, exit and fork events are dropped (the helper
+    already reports them, with the right agent), and a call Tetragon refused or killed is marked
+    denied so the guard freezes and audits the agent like any other kernel refusal.
+    """
+
+    def __init__(self, command=None, tetragon_command=None, tetragon_path=None, popen=subprocess.Popen, on_spawn=None):
+        super().__init__(command, popen=popen, on_spawn=on_spawn)
+        self._ext = ExternalCollector("tetragon", tetragon_command, tetragon_path, popen=popen)
+        self._ext.add_event = self._from_tetragon  # type: ignore[method-assign]
+        self.tetragon_events = 0
+
+    def start(self, timeout: float = 20.0) -> None:
+        super().start(timeout)
+        try:
+            self._ext.start()
+        except EbpfError:
+            super().stop()
+            raise
+
+    def stop(self) -> None:
+        self._ext.stop()
+        super().stop()
+
+    def track(self, pid: int) -> None:
+        super().track(pid)
+        self._ext._tree.add_root(int(pid))
+
+    def untrack(self, pid: int) -> None:
+        super().untrack(pid)
+        self._ext._tree.remove_root(int(pid))
+
+    def add_event(self, ev: dict, raw_line: str | None = None) -> None:
+        root = ev.get("root")
+        if isinstance(root, int) and root:
+            # Tetragon numbers processes as the host kernel does; the helper reports both numberings
+            for key in ("pid", "hpid"):
+                if isinstance(ev.get(key), int) and ev[key]:
+                    self._ext._tree.learn(ev[key], root)
+        super().add_event(ev, raw_line)
+
+    def _from_tetragon(self, ev: dict, raw_line: str | None = None) -> None:
+        if ev.get("ev") in ("exec", "exit", "fork"):
+            return
+        ev["via"] = "tetragon"
+        if str(ev.get("action") or ev.get("priority") or "").lower() in _BLOCKING_ACTIONS:
+            ev["denied"] = True
+        self.tetragon_events += 1
+        super().add_event(ev, raw_line)
+
+    def tetragon_alive(self) -> bool:
+        return self._ext.alive
+
+    def warnings(self) -> list[str]:
+        out = super().warnings()
+        if not self._ext.alive:
+            out = [*out, "tetragon stream ended (is the Tetragon agent still running?); the guard keeps working without it"]
+        elif self._ext._unattributed >= 200 and self._ext._emitted == 0:
+            out = [*out, "Tetragon events never matched a guarded agent: check that this Tetragon is the one on this host"]
+        return out
+
+
+def tetragon_running() -> bool:
+    """Is a Tetragon agent running on this host?"""
+    try:
+        for proc in psutil.process_iter(["name"]):
+            if (proc.info.get("name") or "").startswith("tetragon") and proc.info["name"] != "tetragon-operator":
+                return True
+    except (psutil.Error, OSError):
+        pass
+    return False
+
+
+def make_collector(source: str, command: str | None, path: str | None, ebpf_loader: str | None, on_spawn=None,
+                   companion: bool = False) -> EbpfCollector:
+    """The collector for ``--source`` (the built-in helper for ``ebpf``; with ``companion``, plus Tetragon's stream)."""
+    if source == "ebpf" and companion:
+        return CompanionCollector(shlex.split(ebpf_loader) if ebpf_loader else None,
+                                  shlex.split(command) if command else None, path, on_spawn=on_spawn)
     if source == "ebpf":
         return EbpfCollector(shlex.split(ebpf_loader) if ebpf_loader else None, on_spawn=on_spawn)
     return ExternalCollector(source, shlex.split(command) if command else None, path)
